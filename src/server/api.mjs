@@ -982,7 +982,21 @@ export function createApiRouter({ store, aiElaborator, events, executorProbe = d
         projectId: project.id,
       });
       const sessionId = created?.sessionId ?? null;
-      if (!sessionId) throw new TbError("SESSION_CREATE_FAILED", "宿主未能创建会话", { reason: created?.reason ?? null });
+      if (!sessionId) throw new TbError("SESSION_CREATE_FAILED", "宿主未能创建会话", { reason: created?.reason ?? null, detail: created?.detail ?? null });
+      // 卡 `-306`（R183）：**落指针前再验一次**。真机事故：宿主建会话失败后回落成裸会话 `session-1`，
+      // 这里照旧写了指针 ⇒ 看板报「重建成功」、实际指着一个打不开的会话。插件侧已改成失败返回 null，
+      // 但这一层是**写用户数据前的最后一道**，不能只依赖上游自觉。
+      if (typeof port.sessionExists === "function") {
+        let verify = null;
+        try { verify = await port.sessionExists(sessionId); } catch { verify = null; }
+        if (verify?.exists === false) {
+          throw new TbError(
+            "SESSION_CREATE_UNVERIFIED",
+            `新建会话 ${sessionId} 在本机不存在（宿主可能回落成了裸会话）→ **主会话指针未被改写**`,
+            { sessionId, reason: created?.reason ?? null, detail: created?.detail ?? null },
+          );
+        }
+      }
       // FR-84 补口（2026-10-23）· **建完必须验工作区**：宿主若忽略 `cwd`（或本 DSH 实例的工作区与项目不一致），
       // 新会话会落在**进程目录**上 —— 此时若照旧写回指针，用户会得到「重建了还是说工作区不对」的**静默错绑**。
       // 现在改成**如实失败**：报出两个路径、不改写主会话指针（新会话留在磁盘上，不删除、不引用）。

@@ -90,6 +90,8 @@ export const ERROR_CATEGORY = Object.freeze({
   // 冲突
   // 卡 `-229`（R170）：开局缺口投递时项目还没绑主会话 ⇒ 冲突类（先绑/重建主会话再重试；非数据错误）
   NO_MAIN_SESSION: EXIT.CONFLICT,
+  // 卡 `-306`（R183）：宿主声称建好了会话但该会话在本机不存在（多为回落成裸会话）⇒ 拒绝写主会话指针。
+  SESSION_CREATE_UNVERIFIED: EXIT.CONFLICT,
   // 卡 `-293`（R197）：**只读文件查看端点**的逐条拒绝码。
   // 为什么每种拒绝一个码：验收③要求「`../` / workspace 外 / 不存在」各返回**明确**错误码 ——
   // 全塞进 USAGE_ERROR 等于没分。人看到码才知道是「路径写法不对」「越界」还是「文件真不在」。

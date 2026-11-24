@@ -28,6 +28,8 @@ import { createLlmElaborator } from "./src/host/ai-elaborator.mjs";
 import { createTeamEnginePort } from "./src/host/team-engine.mjs";
 // P5 档 C（卡 `-210`）：开局注入的唯一实现 —— 宿主建会话出口与 `tb-flow inject` 共用同一段判定。
 import { injectFlow } from "./src/core/flow-inject.mjs";
+// 卡 `-306`（需求 `R183`）：投递失败分型 + 落指针前的建会话校验（纯函数，便于单测）。
+import { classifyDeliveryFailure, evaluateSessionCreation, isSessionNotFound } from "./src/core/session-dispatch.mjs";
 
 export const name = "taskboard-workbench";
 export const inject = ["webServer"];
@@ -231,6 +233,10 @@ export function createHostSessionPort({ getService, getCtx, getStore } = {}) {
    */
   async function deliver(sessionId, text) {
     if (!sessionId || !text) return { sent: false, reason: "no-target" };
+    // 卡 `-306`（R183）：**每次尝试都留痕**。旧实现只把最后一次的错误抛给人，
+    // 于是「会话是冷的」与「宿主没有投递通道」在卡片上长得一模一样（都写 prompt-unavailable）——
+    // 前者人点一下侧栏就能解决，后者是能力缺失，必须分开报。
+    const attempts = [];
     const scoped = await scopedSessionController(`tb-session:${sessionId}`);
     const sc = scoped ?? sessionController();
     if (typeof sc?.prompt === "function") {
@@ -239,21 +245,29 @@ export function createHostSessionPort({ getService, getCtx, getStore } = {}) {
           { requestId: mkRequestId(), sessionId, mode: "queue", content: [{ type: "text", text }] },
           new AbortController().signal,
         );
-        return { sent: true, via: scoped ? "scoped.sessionController.prompt" : "sessionController.prompt" };
+        return { sent: true, via: scoped ? "scoped.sessionController.prompt" : "sessionController.prompt", attempts };
       } catch (error) {
-        console.error(`[taskboard-workbench] sessionController.prompt failed: ${error?.message ?? error}`);
+        const message = error?.message ?? String(error);
+        attempts.push({ via: scoped ? "scoped.sessionController.prompt" : "sessionController.prompt", reason: message });
+        console.error(`[taskboard-workbench] sessionController.prompt failed: ${message}`);
       }
+    } else {
+      attempts.push({ via: "sessionController.prompt", reason: "prompt-method-unavailable" });
     }
     const api = sessions();
     if (typeof api?.sendMessage === "function") {
       try {
         await api.sendMessage(sessionId, text);
-        return { sent: true, via: "sessions.sendMessage" };
+        return { sent: true, via: "sessions.sendMessage", attempts };
       } catch (error) {
-        return { sent: false, reason: error?.message ?? String(error) };
+        const message = error?.message ?? String(error);
+        attempts.push({ via: "sessions.sendMessage", reason: message });
       }
+    } else {
+      attempts.push({ via: "sessions.sendMessage", reason: "send-message-unavailable" });
     }
-    return { sent: false, reason: "prompt-unavailable" };
+    const verdict = classifyDeliveryFailure(attempts.map((a) => a.reason));
+    return { sent: false, reason: verdict.code, guidance: verdict.guidance, attempts };
   }
   /**
    * 会话改名（2026-10-23 用户命名约束）。
@@ -274,6 +288,34 @@ export function createHostSessionPort({ getService, getCtx, getStore } = {}) {
       console.error(`[taskboard-workbench] sessionController.rename failed: ${error?.message ?? error}`);
       return { renamed: false, reason: error?.code ?? String(error?.message ?? error) };
     }
+  }
+  /**
+   * 卡 `-306`（R183）：**建完必须验**——会话要真存在、且（给了 cwd 时）工作区要一致。
+   *
+   * 真机事故：`sc.create` 因 preset binding 失败后回落到 `sessions().create()`，产出裸会话
+   * `session-1`（无 cwd / 无 preset / 不可 resume），却被 rebind 路由当成「建成」写成项目主会话指针
+   * ⇒ 看板报「重建成功」，实际指着一个打不开的会话。判定逻辑在 `evaluateSessionCreation()`（纯函数，可单测）。
+   */
+  async function verifyCreatedSession(sessionId, cwd) {
+    if (!sessionId) return evaluateSessionCreation({ sessionId: null });
+    let exists = null;
+    try {
+      const q = getService?.("sessionQuery");
+      if (typeof q?.observeSession === "function") {
+        const observed = await q.observeSession(sessionId);
+        if (typeof observed?.[Symbol.dispose] === "function") { try { observed[Symbol.dispose](); } catch { /* ignore */ } }
+        exists = Boolean(observed);
+      }
+    } catch (error) {
+      // 两种宿主错误码（`SESSION_QUERY_SESSION_NOT_FOUND` / `session/not-found`）都认，见 `isSessionNotFound()`。
+      exists = isSessionNotFound(error) ? false : null;
+    }
+    let originCwd = null;
+    if (cwd) {
+      try { originCwd = (await buildSessionIndex())?.map?.get?.(sessionId)?.cwd ?? null; }
+      catch { originCwd = null; }
+    }
+    return evaluateSessionCreation({ sessionId, exists, requestedCwd: cwd ?? null, originCwd });
   }
   /** 建完补标题：未给 title / 未建出会话 / 改名失败 ⇒ 一律**如实**回报，供上层决定是否提示用户。 */
   async function applyTitle(sessionId, title) {
@@ -317,6 +359,12 @@ export function createHostSessionPort({ getService, getCtx, getStore } = {}) {
           // （`session-other-workspace`），形成「重建了还是打不开」的锁死。故这里把项目工作区透传给宿主。
           const created = await sc.create(cwd ? { cwd } : {});
           const sessionId = typeof created === "string" ? created : (created?.sessionId ?? created?.id ?? null);
+          // 卡 `-306`：**验不过就当没建成**（绝不让裸会话冒充成功）
+          const verdict = await verifyCreatedSession(sessionId, cwd ?? null);
+          if (!verdict.ok) {
+            console.error(`[taskboard-workbench] createSession rejected: ${verdict.reason} — ${verdict.detail}`);
+            return { sessionId: null, presetApplied: false, titleApplied: false, titleReason: verdict.reason, reason: verdict.reason, detail: verdict.detail };
+          }
           const named = await applyTitle(sessionId, title);
           const presetApplied = sessionId && preset ? (await deliver(sessionId, preset)).sent : false;
           // 开局注入排在「预置指令」之后：先给人/agent 看这一轮的任务，再补流程护栏（顺序可观测、可测）。
@@ -337,6 +385,13 @@ export function createHostSessionPort({ getService, getCtx, getStore } = {}) {
       } catch (error) {
         console.error(`[taskboard-workbench] sessions.create failed: ${error?.message ?? error}`);
         return { sessionId: null, presetApplied: false, titleApplied: false, titleReason: title ? "session-create-failed" : "no-title" };
+      }
+      // 卡 `-306`：**回落路径同样要验** —— `sessions.create()` 自铸的 `session-<n>` 若不存在/工作区不符，
+      // 一律回 null（旧实现在这里把裸会话当成功返回，是本次事故直接成因）。
+      const verdictFallback = await verifyCreatedSession(sessionId, cwd ?? null);
+      if (!verdictFallback.ok) {
+        console.error(`[taskboard-workbench] createSession fallback rejected: ${verdictFallback.reason} — ${verdictFallback.detail}`);
+        return { sessionId: null, presetApplied: false, titleApplied: false, titleReason: verdictFallback.reason, reason: verdictFallback.reason, detail: verdictFallback.detail };
       }
       const namedFallback = await applyTitle(sessionId, title);
       const presetApplied = sessionId && preset ? (await deliver(sessionId, preset)).sent : false;
@@ -385,7 +440,7 @@ export function createHostSessionPort({ getService, getCtx, getStore } = {}) {
           if (typeof observed?.[Symbol.dispose] === "function") { try { observed[Symbol.dispose](); } catch { /* ignore */ } }
           return { sessionId, exists: observed !== undefined && observed !== null, source: "sessionQuery.observeSession" };
         } catch (error) {
-          if (error?.code === "SESSION_QUERY_SESSION_NOT_FOUND") return { sessionId, exists: false, source: "sessionQuery.observeSession" };
+          if (isSessionNotFound(error)) return { sessionId, exists: false, source: "sessionQuery.observeSession" };
           return { sessionId, exists: null, source: `sessionQuery-error:${error?.code ?? error?.message ?? "unknown"}` };
         }
       }
