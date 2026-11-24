@@ -5950,7 +5950,8 @@
             await loadTasks();
             await openTaskDetail(t);
           } catch (e) {
-            const extra = (e.code === "SESSION_CREATE_FAILED" || e.code === "HOST_UNAVAILABLE")
+            // 卡 `-306`：`SESSION_CREATE_UNVERIFIED`（宿主回了个本机不存在的会话）同样要给出「改绑已有会话」这条下一步。
+            const extra = (e.code === "SESSION_CREATE_FAILED" || e.code === "SESSION_CREATE_UNVERIFIED" || e.code === "HOST_UNAVAILABLE")
               ? " —— 宿主**建会话**能力不可用（当前 DSH 实例可能未加载宿主 shim）。改用下方「改绑到本工作区已有会话」：不新建会话，直接把已有会话绑为主会话即可接续。"
               : "";
             showBanner(`重建失败：${e.message}${extra}`, "error");
