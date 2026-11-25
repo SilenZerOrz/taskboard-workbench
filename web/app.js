@@ -1655,8 +1655,11 @@
         const stalled = wd.state === "stalled";
         const chip = mk("span", `watchdog-chip ${stalled ? "watchdog-stalled" : "watchdog-decision"}`,
           stalled ? `停滞 ${wd.minutes}m` : "待决策");
+        // 卡 `-308`（R202）：`no-executor` 是「从来没人接过」，不能说成「会话空闲/未在线」。
         chip.title = stalled
-          ? `疑似停滞：已 ${wd.minutes} 分钟无进展回报（会话${wd.reason === "session-offline" ? "未在线" : "空闲"}）——可退回待办重新派发`
+          ? (wd.reason === "no-executor"
+            ? `停在「进行中」${wd.minutes} 分钟，但从未有过执行者（无会话 / 无尝试 / 无进展回报）——先派一次单或退回待办`
+            : `疑似停滞：已 ${wd.minutes} 分钟无进展回报（会话${wd.reason === "session-offline" ? "未在线" : "空闲"}）——可退回待办重新派发`)
           : `执行方给出「下一步建议」（${wd.followups.length} 条），等待你决策：派生为子任务 或 忽略`;
         topline.appendChild(chip);
       }
@@ -6526,7 +6529,10 @@
             }));
             wsec.appendChild(bar);
           } else if (watch.state === "stalled") {
-            const p = mk("p", "hint", `⚠ 疑似停滞：已 ${watch.minutes} 分钟无进展回报（执行会话${offline ? "未在线" : "空闲"}）。任务会一直停在「进行中」——用上方「退回待办（重新派发）」释放并重派，或「标记失败」留证据。`);
+            const noExec = watch.reason === "no-executor";
+            const p = mk("p", "hint", noExec
+              ? `⚠ 停在「进行中」已 ${watch.minutes} 分钟，但**从来没有执行者**（无执行会话、无在途尝试、无进展回报）—— 通常是「授权开工」之后没派单。它不会自己动：先派一次单，或退回待办。`
+              : `⚠ 疑似停滞：已 ${watch.minutes} 分钟无进展回报（执行会话${offline ? "未在线" : "空闲"}）。任务会一直停在「进行中」——用上方「退回待办（重新派发）」释放并重派，或「标记失败」留证据。`);
             p.style.color = "#c0392b";
             wsec.appendChild(p);
           } else {

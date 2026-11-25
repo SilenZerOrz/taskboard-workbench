@@ -107,7 +107,18 @@ export function assessTask({ task, comments = [], sessionState = null, currentRu
   const sessionKnown = Boolean(sessionState?.sessionId);
   const running = Boolean(sessionState?.running) || (!sessionKnown && runInFlight(currentRun, { now, thresholdMs }));
   const live = Boolean(sessionState?.live);
-  const reason = running ? null : live ? "session-idle" : "session-offline";
+  /**
+   * 卡 `-308`（需求 `R202`）· **「从未有过执行者」必须与「会话掉线」分开**。
+   *
+   * 真机形状：人手点「授权开工」把卡推到 `in_progress`，但既没有派单、也没有执行会话/尝试记录。
+   * 旧口径一路落 `session-offline` ⇒ 诊断写成「执行会话未在线」，读起来像"派了单、会话掉了"，
+   * 而回收器那边又因为 `hasRun=false` 判「no-run」不回收 —— 两边各说一半，人不行动就永久卡住。
+   *
+   * 判据（全部成立才算「从未有过执行者」）：无执行会话、会话不 live、无当前尝试、无任何进展评论。
+   * 只要有一条不在（比如有过尝试记录），就仍按「会话掉线」处理 —— 宁可保守。
+   */
+  const neverStarted = !sessionKnown && !live && !currentRun && !last;
+  const reason = running ? null : live ? "session-idle" : neverStarted ? "no-executor" : "session-offline";
   if (running) return { ...base, state: "running", minutes, lastProgressAt: lastAt, followups, question };
   // 会话已不在执行：有可跟进项 → 等人决策；否则超阈值 → 停滞
   if (followups.length > 0) return { ...base, state: "awaiting-decision", minutes, lastProgressAt: lastAt, followups, question, reason };

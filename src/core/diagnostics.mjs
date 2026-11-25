@@ -433,13 +433,19 @@ export const DIAGNOSTIC_RULES = Object.freeze([
       if (ctx.artifacts?.delivered) return null;
       const enc = encodeRef(task.identifier);
       const offline = watchdog.reason === "session-offline";
+      // 卡 `-308`（需求 `R202`）：`no-executor` 是**另一种病** —— 不是「派了单会话掉了」，
+      // 而是「从来没人接过」。旧文案把它说成「执行会话未在线」，人只会去查会话。
+      const noExecutor = watchdog.reason === "no-executor";
       return {
         kind: "stalled", severity: "high",
-        title: `疑似停滞：${watchdog.minutes} 分钟无进展`,
-        detail: `任务仍在「进行中」，但执行会话${offline ? "未在线" : "已空闲"}且已 ${watchdog.minutes} 分钟无进展回报。任务会一直占着「进行中」列，需要人决定重派还是收尾。`,
+        title: noExecutor ? `停在「进行中」但从未有过执行者` : `疑似停滞：${watchdog.minutes} 分钟无进展`,
+        detail: noExecutor
+          ? `任务在「进行中」已 ${watchdog.minutes} 分钟，但**从来没有执行者**：没有执行会话、没有在途尝试记录、也没有任何进展回报。`
+            + `通常是「授权开工 / 手动移到进行中」之后**没有派单**。它不会自己动，需要人派一次单或退回待办。`
+          : `任务仍在「进行中」，但执行会话${offline ? "未在线" : "已空闲"}且已 ${watchdog.minutes} 分钟无进展回报。任务会一直占着「进行中」列，需要人决定重派还是收尾。`,
         suggested: "retry",
         actions: [
-          action("retry", "退回待办（重新派发）", { kind: "primary", path: `/api/tasks/${enc}/execution/retry` }),
+          action("retry", noExecutor ? "重新派发（先派单）" : "退回待办（重新派发）", { kind: "primary", path: `/api/tasks/${enc}/execution/retry` }),
           ...sessionActions(ctx),
           action("fail", "标记失败（留证据）", { path: `/api/tasks/${enc}/execution/fail` }),
           action("dismiss", "忽略此项", { path: `/api/tasks/${enc}/diagnostics/dismiss`, body: { kind: "stalled" } }),
@@ -464,7 +470,12 @@ export const DIAGNOSTIC_RULES = Object.freeze([
       // 本诊断的原文是「…**这条任务事实上没人干**」—— 若卡上已有交付产物，这句话**本身就是假的**
       // （有人干了，只是没续认领 / 没改状态）⇒ 不报。真没产物时照报（宁可假阳性不可漏报）。
       if (ctx.artifacts?.delivered) return null;
-      const why = claim?.locked && claim?.expired ? "认领已过期" : claim?.locked ? "认领心跳陈旧" : "未被执行者认领";
+      // 卡 `-308`（需求 `R202`）：`没派过单` 与 `派了但认领锁丢了` 是两件事，文案不能混。
+      const neverDispatched = !ctx.inflight?.hasRun && !sessionState?.sessionId && !claim?.locked;
+      const why = claim?.locked && claim?.expired ? "认领已过期"
+        : claim?.locked ? "认领心跳陈旧"
+        : neverDispatched ? "本卡从未派过单（无执行会话、无尝试记录、无认领锁）"
+        : "未被执行者认领";
       // 卡 `-294`（需求 `R198`）：把「**无心跳**」这条事实写进诊断正文 ——
       // 只说「没人干」人不信（他刚派过单），说清「最后一次心跳在 N 分钟前」才是可核对的事实。
       // 界面据此**不许**再把这张卡说成「运行中」。
