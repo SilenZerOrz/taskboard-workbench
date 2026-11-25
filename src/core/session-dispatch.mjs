@@ -67,13 +67,25 @@ export function classifyDeliveryFailure(reasons = []) {
  * @param {string|null} input.sessionId - 宿主返回的会话标识。
  * @param {boolean|null|undefined} input.exists - `sessionExists()` 的 `exists`（`null` = 探不到）。
  * @param {string|null} input.requestedCwd - 期望工作区（项目 workspacePath）。
- * @param {string|null} input.originCwd - 该会话的真实 cwd（`null` = 探不到）。
+ * @param {string|null} input.originCwd - 该会话的真实 cwd（`null` = 未返回 / 探不到）。
+ * @param {boolean} input.requireWorkspace - **新建会话**必须为 true：建的时候我们就给了 cwd，
+ *   拿不回 cwd 本身就是缺陷签名（裸会话：`header.cwd === undefined`）。
+ *   对「已存在的会话」保持 false —— 那种情况探不到 cwd 只是判不准，不得据此拒绝。
  * @returns {{ok: boolean, reason: string|null, detail: string|null}}
  */
-export function evaluateSessionCreation({ sessionId = null, exists = null, requestedCwd = null, originCwd = null } = {}) {
+export function evaluateSessionCreation({ sessionId = null, exists = null, requestedCwd = null, originCwd = null, requireWorkspace = false } = {}) {
   if (!sessionId) return { ok: false, reason: "no-session-id", detail: "宿主没有返回会话标识" };
   if (exists === false) {
     return { ok: false, reason: "session-not-exists", detail: `宿主声称建好了 ${sessionId}，但该会话在本机不存在（通常是回落成了裸会话）` };
+  }
+  // 只对「**探到了会话、却拿不回 cwd**」判死。宿主没有 sessionQuery（`exists===null`）属判不准，
+  // 照旧不拦 —— 否则会把不支持探测的宿主整体打死（`tests/session-naming` 就是这种情况）。
+  if (requireWorkspace && exists === true && requestedCwd && !originCwd) {
+    return {
+      ok: false,
+      reason: "session-workspace-missing",
+      detail: `宿主建出的 ${sessionId} 没有工作区（header.cwd 缺失 = 裸会话签名），项目工作区是 ${requestedCwd}`,
+    };
   }
   if (requestedCwd && originCwd && originCwd !== requestedCwd) {
     return { ok: false, reason: "session-other-workspace", detail: `会话落在 ${originCwd}，项目工作区是 ${requestedCwd}` };

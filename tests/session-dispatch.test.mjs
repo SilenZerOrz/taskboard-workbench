@@ -101,6 +101,21 @@ test("建会话校验：真存在且工作区相符 ⇒ 通过", () => {
   assert.equal(evaluateSessionCreation({ sessionId: "s-ok", exists: true, requestedCwd: "/ws/p1", originCwd: "/ws/p1" }).ok, true);
 });
 
+test("建会话校验：新建会话拿不回 cwd ⇒ session-workspace-missing（裸会话真机签名）", () => {
+  const v = evaluateSessionCreation({ sessionId: "session-1", exists: true, requestedCwd: "/ws/p1", originCwd: null, requireWorkspace: true });
+  assert.equal(v.ok, false);
+  assert.equal(v.reason, "session-workspace-missing");
+  assert.match(v.detail, /header\.cwd/);
+});
+
+test("建会话校验：requireWorkspace=false 时 cwd 未知不拦（已存在会话的读路径语义不变）", () => {
+  assert.equal(evaluateSessionCreation({ sessionId: "s-ok", exists: true, requestedCwd: "/ws/p1", originCwd: null }).ok, true);
+});
+
+test("建会话校验：宿主没有 sessionQuery（exists=null）⇒ 判不准不拦，不把整类宿主打死", () => {
+  assert.equal(evaluateSessionCreation({ sessionId: "s-ok", exists: null, requestedCwd: "/ws/p1", originCwd: null, requireWorkspace: true }).ok, true);
+});
+
 // ---------------------------------------------------------------------------
 // C. createHostSessionPort：投递分型 + 回落裸会话不冒充成功（真机事故复现）
 // ---------------------------------------------------------------------------
@@ -181,6 +196,26 @@ test("建会话：回落会话真存在且工作区相符 ⇒ 照旧成功（新
   const r = await port.createSession({ cwd: "/ws/p1" });
   assert.equal(r.sessionId, "session-9");
   assert.equal(r.presetApplied, false);
+});
+
+test("建会话：回落会话存在但 header 没有 cwd ⇒ 回 null（真机 pid 1630 复现：exists=true 但 header.cwd undefined）", async () => {
+  const port = createHostSessionPort({
+    getService: (name) => {
+      if (name === "sessionController") return { async create() { throw new Error("failed to create session: boom"); } };
+      if (name === "sessions") return { async create() { return "session-1"; } };
+      if (name === "sessionQuery") {
+        return {
+          // 裸会话：会话**在**，但 header 里没有 cwd（宿主 rename 正是因此报 `session "session-1" not found`）
+          async observeSession() { return { header: { id: "session-1" } }; },
+          async listSessions() { return [{ header: { id: "session-1" } }]; },
+        };
+      }
+      return undefined;
+    },
+  });
+  const r = await port.createSession({ cwd: "/ws/p1" });
+  assert.equal(r.sessionId, null, "exists=true 但 cwd 缺失同样不许冒充成功");
+  assert.equal(r.reason, "session-workspace-missing");
 });
 
 test("建会话：回落会话落在别的工作区 ⇒ 回 null（session-other-workspace）", async () => {

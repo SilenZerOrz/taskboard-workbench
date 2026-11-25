@@ -299,23 +299,29 @@ export function createHostSessionPort({ getService, getCtx, getStore } = {}) {
   async function verifyCreatedSession(sessionId, cwd) {
     if (!sessionId) return evaluateSessionCreation({ sessionId: null });
     let exists = null;
+    let originCwd = null;
     try {
       const q = getService?.("sessionQuery");
       if (typeof q?.observeSession === "function") {
         const observed = await q.observeSession(sessionId);
-        if (typeof observed?.[Symbol.dispose] === "function") { try { observed[Symbol.dispose](); } catch { /* ignore */ } }
+        // 卡 `-306` 真机二轮（2026-11-25 · pid 1630）：裸会话在 sessionQuery 里**存在但 `header.cwd === undefined`**，
+        // 所以「`exists:true`」不足以判「建成」—— 必须**读 cwd 本身**（这正是宿主 `rename` 报 `session "x" not found` 的判据）。
+        const header = observed?.header ?? observed ?? null;
+        originCwd = header?.cwd ?? null;
         exists = Boolean(observed);
+        if (typeof observed?.[Symbol.dispose] === "function") { try { observed[Symbol.dispose](); } catch { /* ignore */ } }
       }
     } catch (error) {
       // 两种宿主错误码（`SESSION_QUERY_SESSION_NOT_FOUND` / `session/not-found`）都认，见 `isSessionNotFound()`。
       exists = isSessionNotFound(error) ? false : null;
     }
-    let originCwd = null;
-    if (cwd) {
+    // observeSession 没给 cwd 时再退回索引兜底（索引有 15s 缓存，只作补充，不作为唯一判据）。
+    if (cwd && originCwd == null) {
       try { originCwd = (await buildSessionIndex())?.map?.get?.(sessionId)?.cwd ?? null; }
       catch { originCwd = null; }
     }
-    return evaluateSessionCreation({ sessionId, exists, requestedCwd: cwd ?? null, originCwd });
+    // **新建**会话一律要求工作区可核（`requireWorkspace`）—— 建的时候就给了 cwd，拿不回来就是裸会话。
+    return evaluateSessionCreation({ sessionId, exists, requestedCwd: cwd ?? null, originCwd, requireWorkspace: Boolean(cwd) });
   }
   /** 建完补标题：未给 title / 未建出会话 / 改名失败 ⇒ 一律**如实**回报，供上层决定是否提示用户。 */
   async function applyTitle(sessionId, title) {
