@@ -538,6 +538,8 @@
     const sessionId = options.session ?? null; // FR-60：会话上下文（由 conversation.view 注入传入）
     const cwd = options.cwd ?? null;
     const openHostSession = typeof options.openSession === "function" ? options.openSession : null; // FR-48：客户端会话切换
+    // 卡 `-309`（R201）：带「先刷新浏览器端会话目录再重试」的版本（lib/client.js 提供）。
+    const openHostSessionRetry = typeof options.openSessionRetry === "function" ? options.openSessionRetry : null;
     // 卡 `-293`（需求 `R197`）：客户端宿主「打开文件」能力。**探到才调用**，探不到就降级到抽屉内只读查看器。
     const openHostFile = typeof options.openFile === "function" ? options.openFile : null;
     const doc = root.ownerDocument ?? document;
@@ -2536,14 +2538,51 @@
         return box;
       };
 
+      // 卡 `-309`（需求 `R201`）：投递失败不能只丢一个码 —— 三个码各对应一个**可执行**的下一步。
+      // 文案与 `src/core/session-dispatch.mjs` 的 guidance 同口径（服务端当前不回传 guidance ⇒ 这里按码映射；
+      // 哪天服务端带上 guidance，前端应改为优先用回包字段）。
+      const ADVANCE_FAIL_GUIDE = {
+        "session-cold": "目标会话是冷的（宿主未装载）：先在 DSH 打开它，再重试",
+        "session-not-found": "目标会话在本机不存在：请改绑到本工作区已有会话",
+        "prompt-unavailable": "宿主没有投递通道（能力缺失），不是卡片问题",
+      };
+      const announceAdvance = async () => {
+        const r = await api("POST", `/api/projects/${q}/advance/announce`, {});
+        if (r?.delivered) {
+          showBanner(`已投给主会话（${r.sessionId}）：${r.items} 项待办 + ${r.memory} 条记忆，一段装载块`, "info");
+          return { ok: true, r };
+        }
+        const guide = ADVANCE_FAIL_GUIDE[r?.reason] ?? "";
+        showBanner(`投递失败：${r?.reason ?? "宿主会话通道不可用"}${guide ? ` —— ${guide}` : ""}（清单仍可在此页直接处理）`, "error");
+        return { ok: false, r };
+      };
+      // `session-cold` 的自救出口：打开主会话 → **等它真活**(live=true) → 再重投。
+      // 没等到 live 就不重投（否则只是把 session-cold 再打一次），也不谎称成功。
+      const warmMainThenRetry = async (sid) => {
+        const short = String(sid).slice(0, 18);
+        const opened = await openSessionJump(sid);
+        if (!opened) {
+          showBanner(`自动打开主会话失败 —— 请到 DSH 左侧会话列表点开 ${short}，再回来点「投给主会话」`, "error");
+          return;
+        }
+        let live = false;
+        for (let i = 0; i < 16; i += 1) {
+          const st = await api("GET", `/api/sessions/${encodeURIComponent(sid)}/state`).catch(() => null);
+          if (st?.live) { live = true; break; }
+          await new Promise((resolve) => setTimeout(resolve, 500));
+        }
+        if (!live) {
+          showBanner(`会话 ${short} 仍未装载（live=false）：在 DSH 里给它发一句话让它起来，再点「投给主会话」`, "error");
+          return;
+        }
+        await announceAdvance();
+      };
       const p1 = panelEl(`推进清单 · ${list.count} 项`,
         btn("刷新", () => void renderAdvance()),
         hostBtn("投给主会话", async () => {
           try {
-            const r = await api("POST", `/api/projects/${q}/advance/announce`, {});
-            showBanner(r?.delivered
-              ? `已投给主会话（${r.sessionId}）：${r.items} 项待办 + ${r.memory} 条记忆，一段装载块`
-              : `投递失败：${r?.reason ?? "宿主会话通道不可用"}（清单仍可在此页直接处理）`, r?.delivered ? "info" : "error");
+            const out = await announceAdvance();
+            if (!out.ok && out.r?.reason === "session-cold" && out.r?.sessionId) await warmMainThenRetry(out.r.sessionId);
           } catch (e) { showBanner(`投递失败：${e.message}${e.code ? `（${e.code}）` : ""}`, "error"); }
         }, "primary"));
       if (list.count === 0) {
@@ -3188,24 +3227,31 @@
      * 能力门：按钮文案固定「打开会话」，`HOST_BUTTON_LABELS` 里已有该条 ⇒ `applyHostGate` 按
      * `openSession` 能力位统一置灰并补 title，不需要这里再判一次。
      */
-    const openSessionJump = (sid) => {
+    const openSessionJump = async (sid) => {
       const target = String(sid ?? "").trim();
-      if (!target) { showBanner("没有可打开的会话标识", "error"); return; }
+      if (!target) { showBanner("没有可打开的会话标识", "error"); return false; }
       const short = target.length > 18 ? `${target.slice(0, 18)}…` : target;
-      if (!openHostSession) {
+      const opener = openHostSessionRetry ?? openHostSession;
+      if (!opener) {
         void copyText(target);
         showBanner(`本实例没有宿主会话通道，无法直接跳转 —— 已复制会话标识 ${short}，可在侧栏搜索`, "error");
-        return;
+        return false;
       }
       let result = null;
-      try { result = openHostSession(target); } catch (error) { result = { ok: false, reason: error?.message ?? String(error) }; }
+      try { result = await Promise.resolve(opener(target)); } catch (error) { result = { ok: false, reason: error?.message ?? String(error) }; }
       if (result?.ok) {
         bringConversationToFront(doc, target);
         showBanner(`已打开会话 ${short}（若仍停在「任务工作台」页，点上方「对话」即可看历史）`, "info");
-        return;
+        return true;
       }
       void copyText(target);
-      showBanner(`打开会话失败：${result?.reason ?? "宿主未接受该会话"} —— 已复制会话标识 ${short}`, "error");
+      // 卡 `-309`（R201）：`sessions.retain: unknown session` 是**浏览器端目录**里没有这条会话，
+      // 与「宿主拒绝」不是一回事 —— 文案必须给出可执行的下一步，而不是只丢一个错误码。
+      const sidebarHint = result?.hint === "sidebar" || /unknown session/i.test(String(result?.reason ?? ""))
+        ? "；请到 DSH 左侧会话列表点开它（浏览器端目录里没有这条会话时，插件无法代开）"
+        : "";
+      showBanner(`打开会话失败：${result?.reason ?? "宿主未接受该会话"} —— 已复制会话标识 ${short}${sidebarHint}`, "error");
+      return false;
     };
 
     async function renderConfig() {
@@ -3699,12 +3745,16 @@
         const sessList = await api("GET", `/api/projects/${encodeURIComponent(state.projectId)}/sessions`).catch(() => ({ sessions: [], main: null, staleMain: false }));
         // FR-84：**存活徽标**（在线 / 已失效 / 存在性未知）+ 主会话**一键重建**
         // 判不准（exists=null）时如实显示"存在性未知"，不谎报失效。
+        // 卡 `-309`（需求 `R201`）：**「存在」不等于「在线」**。
+        // 旧版 `exists===true` 就渲染「在线」—— 2026-11-25 真机：本项目 6 条绑定会话 live 0/6，
+        // 配置页却 6 个绿标「在线」，直接把人引到「投递失败」上（`session-cold`）。
+        // 四态口径与抽屉 `liveText()` 同源：已失效 / 存在性未知 / 在线(·运行中|空闲) / 存在 · 未装载。
         const livenessPill = (lv) => {
           if (!lv) return pill("未探活", "");
-          const text = lv.exists === true
-            ? `在线${lv.live ? (lv.running ? " · 运行中" : " · 空闲") : (lv.status ? ` · ${lv.status}` : "")}`
-            : lv.exists === false ? "已失效" : "存在性未知";
-          return pill(text, lv.exists === true ? "ok" : lv.exists === false ? "danger" : "");
+          if (lv.exists === false) return pill("已失效", "danger");
+          if (lv.exists !== true) return pill("存在性未知", "");
+          if (lv.live) return pill(`在线${lv.running ? " · 运行中" : " · 空闲"}`, "ok");
+          return pill("存在 · 未装载", "warn", "会话文件在磁盘上，但本实例没有装载它 —— 投递/打开前需要先在 DSH 打开一次");
         };
         const rebindMain = async () => {
           if (!window.confirm("重建并绑定项目主会话？\n\n将新建一个会话、写回项目主会话指针，并投递 FR-61 开局提示词（旧指针被替换；旧会话本身不被删除）。")) return;
@@ -3788,7 +3838,7 @@
             ));
           }
         }
-        links.appendChild(mk("p", "hint", "存活判定来源：宿主 `sessionQuery.observeSession`（持久化会话存在性）；判不准时显示「存在性未知」并按有效处理（不阻断打开）。主会话失效时用「重建并绑定主会话」接续。"));
+        links.appendChild(mk("p", "hint", "存活判定来源：`exists` 来自宿主 `sessionQuery.observeSession`（持久化会话存在性），`live` 来自进程内 agents 注册表。**「存在 · 未装载」= 文件在磁盘上、本实例没装载它** —— 此时投递会回 `session-cold`，先在 DSH 打开一次即可；「已失效」才需要「重建并绑定主会话」。"));
 
         // FR-81：通知订阅（游标 + notify/wake）——工作台关着也能把任务终态闭环回目标会话
         const NOTIFY_MODES = [
