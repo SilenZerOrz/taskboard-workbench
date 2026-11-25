@@ -11,8 +11,9 @@ import path from "node:path";
 import test from "node:test";
 
 import {
-  MEMORY_FILES, MEMORY_FILE_NAMES, ensureProjectMemory, memoryDigest, memoryDirOf,
-  normalizeMemoryBody, parseMemoryFile, refreshMemoryIndex, scanProjectMemory,
+  MEMORY_FILES, MEMORY_FILE_NAMES, MEMORY_SUBDIR, acceptMemoryEntry, buildMemoryGuide, ensureProjectMemory,
+  memoryDigest, memoryDirOf, memoryRefsOf, normalizeMemoryBody, normalizeMemorySubdir, parseMemoryEntries,
+  parseMemoryFile, proposeMemoryEntry, refreshMemoryIndex, scanProjectMemory,
 } from "../src/core/project-memory.mjs";
 
 const freshWs = (label) => mkdtempSync(path.join(os.tmpdir(), `tb-mem-${label}-`));
@@ -116,4 +117,140 @@ test("npm 包边界：`package.json#files` 不含 `.taskboard/`（记忆不进�
   const files = pkg.files ?? [];
   assert.ok(!files.some((f) => String(f).includes(".taskboard")), "记忆目录不得随包分发");
   assert.ok(MEMORY_FILES.length === 6, "六份文件钉死，多一份少一份都算改格式");
+});
+
+// ============================================================================
+// 卡 `-299`（R193 · FR-116 ②③④⑤⑥）：proposed / accepted 写入流
+// ----------------------------------------------------------------------------
+// 守六件事：
+//   ① agent 只能写 `proposed`（正文里落 `> status: proposed`，不会自己变 accepted）；
+//   ② 人确认后才 `accepted`，且**幂等**（第二次 changed=false、字节不变）；
+//   ③ 已 accepted 的键再提 ⇒ `MEMORY_CONFLICT` + 当前 digest，且**原文件字节不变**；
+//   ④ 每次写入都重算 frontmatter digest（digestMatches 恒 true）；
+//   ⑤ `memoryRefs[]` 一文件一条、路径为工作区内相对路径、与磁盘文件数一一对应；
+//   ⑥ 子目录只允许工作区内相对路径（绝对路径 / `..` 拒）。
+// ============================================================================
+
+test("-299 ① proposed：写入即 proposed（证据必填），digest 现算且一致", () => {
+  const ws = freshWs("propose");
+  try {
+    const dir = ensureProjectMemory({ workspacePath: ws, date: "2026-11-25" }).dir;
+    const r = proposeMemoryEntry({
+      workspacePath: ws, file: "decisions.md", key: "keep", title: "先不改 schema 17",
+      text: "记忆只写文件，不动表结构。", by: "agent:codex",
+      evidence: [{ kind: "file", ref: "src/core/project-memory.mjs" }], date: "2026-11-25",
+    });
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.equal(r.status, "proposed");
+    assert.equal(r.key, "decision:keep");
+    const parsed = parseMemoryFile(readFileSync(path.join(dir, "decisions.md"), "utf8"), "decisions.md");
+    const entries = parseMemoryEntries(parsed.body);
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].status, "proposed");
+    assert.equal(entries[0].by, "agent:codex");
+    assert.equal(parsed.meta.digest, parsed.digest, "写入后 frontmatter digest 必须等于正文现算值");
+    assert.equal(parsed.meta.provenance, "mixed", "agent 提的条目 ⇒ provenance 记 mixed");
+  } finally { cleanup(ws); }
+});
+
+test("-299 ① 证据必填：没有 evidence[] ⇒ MISSING_FIELD，且不写盘", () => {
+  const ws = freshWs("noevidence");
+  try {
+    const dir = ensureProjectMemory({ workspacePath: ws, date: "2026-11-25" }).dir;
+    const before = readFileSync(path.join(dir, "facts.md"), "utf8");
+    const r = proposeMemoryEntry({ workspacePath: ws, file: "facts.md", key: "port", title: "端口", text: "3080", by: "agent:x", evidence: [] });
+    assert.equal(r.ok, false);
+    assert.equal(r.code, "MISSING_FIELD");
+    assert.equal(readFileSync(path.join(dir, "facts.md"), "utf8"), before, "失败不得改字节");
+  } finally { cleanup(ws); }
+});
+
+test("-299 ②③ accepted：确认后幂等；再提同键 ⇒ MEMORY_CONFLICT 且原字节不变", () => {
+  const ws = freshWs("accept-conflict");
+  try {
+    const dir = ensureProjectMemory({ workspacePath: ws, date: "2026-11-25" }).dir;
+    const p = proposeMemoryEntry({
+      workspacePath: ws, file: "decisions.md", key: "keep", title: "先不改 schema 17",
+      text: "记忆只写文件，不动表结构。", by: "agent:codex",
+      evidence: [{ kind: "command", ref: "npm test" }], date: "2026-11-25",
+    });
+    assert.equal(p.ok, true);
+    const a = acceptMemoryEntry({ workspacePath: ws, file: "decisions.md", key: "keep", by: "human:zyq", date: "2026-11-25" });
+    assert.equal(a.ok, true);
+    assert.equal(a.changed, true);
+    const accepted = readFileSync(path.join(dir, "decisions.md"), "utf8");
+    assert.match(accepted, /> status: accepted · by: human:zyq/);
+    const again = acceptMemoryEntry({ workspacePath: ws, file: "decisions.md", key: "keep", by: "human:zyq", date: "2026-11-25" });
+    assert.equal(again.ok, true);
+    assert.equal(again.changed, false, "二次确认必须幂等");
+    assert.equal(readFileSync(path.join(dir, "decisions.md"), "utf8"), accepted, "幂等确认不得改字节");
+
+    const conflict = proposeMemoryEntry({
+      workspacePath: ws, file: "decisions.md", key: "keep", title: "推翻它",
+      text: "其实要改 schema。", by: "agent:codex", evidence: [{ kind: "file", ref: "x" }], date: "2026-11-25",
+    });
+    assert.equal(conflict.ok, false);
+    assert.equal(conflict.code, "MEMORY_CONFLICT");
+    assert.equal(conflict.digest, memoryDigest(parseMemoryFile(accepted, "decisions.md").body), "冲突必须回当前 digest");
+    assert.ok(conflict.existing && conflict.existing.status === "accepted");
+    assert.equal(readFileSync(path.join(dir, "decisions.md"), "utf8"), accepted, "冲突时原文件一个字节都不许动");
+  } finally { cleanup(ws); }
+});
+
+test("-299 ③ 确认不存在 / 无 status 的条目分别报 MEMORY_NOT_FOUND / MEMORY_NOT_PROPOSED", () => {
+  const ws = freshWs("accept-bad");
+  try {
+    const dir = ensureProjectMemory({ workspacePath: ws, date: "2026-11-25" }).dir;
+    const missing = acceptMemoryEntry({ workspacePath: ws, file: "facts.md", key: "nope" });
+    assert.equal(missing.code, "MEMORY_NOT_FOUND");
+    appendFileSync(path.join(dir, "facts.md"), "\n## fact:raw · 人手工写的条目\n没有 status 行。\n");
+    const raw = acceptMemoryEntry({ workspacePath: ws, file: "facts.md", key: "raw", by: "human" });
+    assert.equal(raw.code, "MEMORY_NOT_PROPOSED");
+  } finally { cleanup(ws); }
+});
+
+test("-299 ⑤ memoryRefs：一文件一条、相对路径、与索引重建幂等", () => {
+  const ws = freshWs("refs");
+  try {
+    ensureProjectMemory({ workspacePath: ws, date: "2026-11-25" });
+    proposeMemoryEntry({ workspacePath: ws, file: "pitfalls.md", key: "p1", title: "坑", text: "内容", by: "agent:x", evidence: [{ kind: "file", ref: "a" }], date: "2026-11-25" });
+    const first = refreshMemoryIndex({ workspacePath: ws, date: "2026-11-25" });
+    assert.equal(first.changed, true);
+    const second = refreshMemoryIndex({ workspacePath: ws, date: "2026-11-25" });
+    assert.equal(second.changed, false, "索引重建必须幂等（内容没变就不落盘）");
+    const scan = scanProjectMemory({ workspacePath: ws });
+    const refs = memoryRefsOf(scan, {});
+    assert.equal(refs.length, scan.files.length);
+    assert.equal(refs.length, 6, "六份文件 ⇒ 六条 ref");
+    assert.ok(refs.every((r) => r.path.startsWith(".taskboard/memory/")), JSON.stringify(refs.map((r) => r.path)));
+    assert.ok(refs.every((r) => !path.isAbsolute(r.path)));
+    assert.equal(refs.filter((r) => r.digestMatches).length, refs.length, "重建索引后全部 digestMatches");
+
+    // 改一份记忆 ⇒ digest 变
+    const p2 = proposeMemoryEntry({ workspacePath: ws, file: "pitfalls.md", key: "p2", title: "坑二", text: "内容二", by: "agent:x", evidence: [{ kind: "file", ref: "b" }], date: "2026-11-25" });
+    const after = memoryRefsOf(scanProjectMemory({ workspacePath: ws }), {});
+    const before1 = refs.find((r) => r.file === "pitfalls.md").digest;
+    const after1 = after.find((r) => r.file === "pitfalls.md").digest;
+    assert.notEqual(after1, before1, "改条目必须让 digest 变化");
+    assert.equal(after1, p2.digest);
+  } finally { cleanup(ws); }
+});
+
+test("-299 ⑥ 子目录：允许相对路径；绝对路径 / `..` 一律拒", () => {
+  assert.equal(normalizeMemorySubdir("docs/mem"), path.join("docs", "mem"));
+  assert.equal(normalizeMemorySubdir(""), MEMORY_SUBDIR);
+  assert.equal(normalizeMemorySubdir("/tmp/x"), null);
+  assert.equal(normalizeMemorySubdir("../x"), null);
+  assert.equal(normalizeMemorySubdir("a/../../b"), null);
+  assert.equal(memoryDirOf("/ws", "/abs"), null);
+  const ws = freshWs("custom");
+  try {
+    const r = ensureProjectMemory({ workspacePath: ws, subdir: "docs/mem", date: "2026-11-25" });
+    assert.ok(r.dir.endsWith(path.join("docs", "mem")));
+    const refs = memoryRefsOf(scanProjectMemory({ workspacePath: ws, subdir: "docs/mem" }), { subdir: "docs/mem" });
+    assert.ok(refs.every((x) => x.path.startsWith("docs/mem/")));
+    const guide = buildMemoryGuide({ projectId: "p1", refs, subdir: "docs/mem" });
+    assert.match(guide, /docs\/mem/);
+    assert.match(guide, /\/memory\/entries\/propose/);
+  } finally { cleanup(ws); }
 });

@@ -3271,7 +3271,7 @@
         box.appendChild(mk("h2", null, `任务工作台 · 配置`));
         box.appendChild(mk("p", "hint", `配置对象：${state.projectId}（${projName}）${sessionId ? " · 会话内" : " · 全局入口"} — 用上方“项目”下拉切换；下方所有保存都作用于该项目。`));
         // 开局向导（团队先行七步 + 复制指令）
-        const [gSettings, gDocs, gItems, gTasks, gNorms, gSpec, gTeams] = await Promise.all([
+        const [gSettings, gDocs, gItems, gTasks, gNorms, gSpec, gTeams, gMemory] = await Promise.all([
           api("GET", `/api/projects/${encodeURIComponent(state.projectId)}/settings`).catch(() => ({})),
           api("GET", `/api/requirements/docs?project=${encodeURIComponent(state.projectId)}`).catch(() => ({ docs: [] })),
           api("GET", `/api/requirements/items?project=${encodeURIComponent(state.projectId)}`).catch(() => ({ items: [] })),
@@ -3283,6 +3283,8 @@
           // 卡 `-228`（R169）：第 4 步「创建执行团队」的真实判据 —— 工作区 `.agent-teams/` 里的第三方团队。
           // 官方团队是常量（永远在）⇒ 不能拿 `teams.length>0` 当「已创建」，否则这一步恒绿＝假绿。
           api("GET", `/api/projects/${encodeURIComponent(state.projectId)}/agent-teams`).catch(() => null),
+          // 卡 `-299`（R193）：项目记忆（文件真源）—— 路径可改 / 最后生成时间与 digest / 一键复制开局引导语
+          api("GET", `/api/projects/${encodeURIComponent(state.projectId)}/memory/files`).catch(() => null),
         ]);
         const gDoc = (gDocs.docs || [])[0] || null;
         const gItemsAll = gItems.items || [];
@@ -3508,6 +3510,91 @@
         };
         box.appendChild(specCard);
         drawSpec(gSpec);
+
+        // ── 卡 `-299`（R193 · FR-116 ②③④⑤⑥）：项目记忆（文件真源） ─────────────────────
+        // 口径：记忆落在 `<工作区>/.taskboard/memory/`（六份 .md），**文件是真源、库里不存正文**。
+        // 这张卡只做四件人能做的事：看位置与最后生成时间/digest、改路径、初始化/重建索引、复制开局引导语。
+        // 写入（proposed）走 API（agent 侧）：界面上**不提供**「直接改 accepted」的按钮 —— 确认必须是人的动作，
+        // 且确认的是「条目」不是「整篇覆盖」（覆盖已 accepted 会被服务端 409 拒掉）。
+        const memCard = card("项目记忆（文件真源）", "落在 <工作区>/.taskboard/memory/：六份 .md 是唯一真源；agent 只能提 proposed，人确认后才 accepted");
+        const memBody = mk("div", "config-body");
+        memCard.appendChild(memBody);
+        const drawMemory = (v) => {
+          memBody.replaceChildren();
+          if (!v) {
+            memBody.appendChild(mk("p", "hint", "当前服务端没有 /memory/files 路由（旧版）—— 重启 web profile 后再看。"));
+            return;
+          }
+          const files = v.files || [];
+          const drifted = files.filter((f) => !f.digestMatches).length;
+          memBody.appendChild(kvList([
+            ["存放位置", `${v.dir || "—"}${v.isOverride ? "（已改）" : v.exists ? "（默认）" : "（未创建）"}`],
+            ["最后生成（索引）", v.lastGeneratedAt ? `${v.lastGeneratedAt}${v.index?.digestShort ? ` · digest ${v.index.digestShort}` : ""}` : "尚无索引"],
+            ["文件数", `${files.length} / 6${v.errors?.length ? `（异常 ${v.errors.length}）` : ""}`],
+            ["digest 不一致", drifted ? `${drifted} 份（被手改过：重建索引即可）` : "0 份"],
+          ]));
+          if (v.overrideInvalid) memBody.appendChild(mk("p", "hint", "⚠ 库里存的记忆目录非法（绝对路径 / 含 ..），已回落到默认 .taskboard/memory；在这里重存一次即可修正。"));
+          const list = mk("ul", "req-list");
+          for (const f of files) {
+            const li = mk("li", "req-item");
+            li.append(mk("span", "req-title", f.name));
+            li.appendChild(pill(`${f.entries} 条`, f.entries ? "accent" : ""));
+            li.appendChild(pill(f.digestShort, f.digestMatches ? "" : "warn", f.digestMatches ? "正文现算 digest 与 frontmatter 一致" : "frontmatter 的 digest 与正文不一致 ⇒ 被手改过"));
+            list.appendChild(li);
+          }
+          memBody.appendChild(list);
+          if ((v.errors || []).length) memBody.appendChild(mk("p", "hint", `异常文件：${v.errors.map((e) => `${e.file}（${e.error}）`).join(" · ")}`));
+          if ((v.extra || []).length) memBody.appendChild(mk("p", "hint", `非规范文件（不入索引）：${v.extra.join(" · ")}`));
+          // 存放位置：可改、可恢复默认（只允许工作区内相对路径，服务端会再校验一次）
+          const dirInput = mk("input");
+          dirInput.placeholder = "留空＝默认 <工作区>/.taskboard/memory；只允许相对路径";
+          dirInput.value = v.isOverride ? v.subdir : "";
+          const dirRow = mk("div", "config-row");
+          dirRow.appendChild(mk("span", null, "存放位置"));
+          const dirRight = mk("span", "config-actions");
+          dirRight.appendChild(dirInput);
+          dirRight.appendChild(btn("保存路径", async () => {
+            try { const out = await api("PUT", `/api/projects/${encodeURIComponent(state.projectId)}/memory`, { dir: dirInput.value.trim(), actor: "human" }); showBanner(out.subdir ? `记忆目录已改为：${out.dir}` : "已恢复默认记忆目录", "info"); drawMemory({ ...v, ...out }); }
+            catch (e) { showBanner(`保存失败：${e.message}`, "error"); }
+          }, "primary"));
+          dirRight.appendChild(btn("恢复默认路径", async () => {
+            try { const out = await api("PUT", `/api/projects/${encodeURIComponent(state.projectId)}/memory`, { dir: null, actor: "human" }); showBanner(`已恢复默认记忆目录：${out.dir}`, "info"); drawMemory({ ...v, ...out }); }
+            catch (e) { showBanner(`恢复失败：${e.message}`, "error"); }
+          }));
+          dirRow.appendChild(dirRight);
+          memBody.appendChild(dirRow);
+          const actions = mk("div", "config-row");
+          actions.appendChild(btn("初始化 / 补缺文件", () => void memoryAction("init"), "primary"));
+          actions.appendChild(btn("重建索引", () => void memoryAction("refresh-index")));
+          actions.appendChild(btn("复制开局引导语", async () => {
+            try {
+              const g = await api("GET", `/api/projects/${encodeURIComponent(state.projectId)}/memory/guide`);
+              const ok = await copyText(g.guide);
+              showBanner(ok ? "已复制项目记忆引导语（可直接粘进新会话）" : "复制失败：浏览器拒绝写剪贴板 —— 请手动选择复制", ok ? "info" : "error");
+            } catch (e) { showBanner(`取引导语失败：${e.message}`, "error"); }
+          }));
+          memBody.appendChild(actions);
+          memBody.appendChild(mk("p", "hint", "写入规则：agent 只能提 proposed（必须带 evidence），人确认后才 accepted；**已 accepted 的条目不得覆盖**（服务端回 409 + 当前 digest，原文件不动）。索引是派生品：改完正文点「重建索引」，内容没变就不会落盘。"));
+        };
+        const refreshMemory = async () => {
+          const v = await api("GET", `/api/projects/${encodeURIComponent(state.projectId)}/memory/files`).catch(() => null);
+          drawMemory(v);
+        };
+        const memoryAction = async (action) => {
+          try {
+            if (action === "init") {
+              const r = await api("POST", `/api/projects/${encodeURIComponent(state.projectId)}/memory/init`, { actor: "human" });
+              showBanner(`已初始化：新建 ${r.created?.length ?? 0} 份 / 已有 ${r.existing?.length ?? 0} 份（已有文件一字不动）`, "info");
+              drawMemory({ ...r, guide: undefined });
+            } else {
+              const r = await api("POST", `/api/projects/${encodeURIComponent(state.projectId)}/memory/refresh-index`, { actor: "human" });
+              showBanner(r.changed ? `索引已重建 · digest ${String(r.digest ?? "").slice(0, 8)}` : "索引内容没变：未落盘（幂等）", "info");
+              drawMemory(r.view);
+            }
+          } catch (e) { showBanner(`${action === "init" ? "初始化" : "重建索引"}失败：${e.message}`, "error"); }
+        };
+        box.appendChild(memCard);
+        drawMemory(gMemory);
 
         const req = card("需求", "需求文档与条目的管理入口");
         req.appendChild(row("需求视图", btn("打开", () => setView("req"), "primary")));

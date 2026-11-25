@@ -45,6 +45,12 @@ import { deriveEmptyState } from "../core/empty-state.mjs";
 // 2026-10-28 拍板 E1–E3 / D-M1–D-M5：项目推进清单（纯投影 + 幂等回写）与项目记忆（L2 条目 + L3 召回）。
 import { buildAdvance, renderAdvanceBlock, applyDecision } from "../core/advance.mjs";
 import { renderMemoryBlock } from "../core/memory.mjs";
+// 卡 `-299`（R193 · FR-116 ②③④⑤⑥）：项目记忆的**文件真源**写入流（proposed → accepted、索引重建、引导语）。
+// 注意与上面 `store.*MemoryEntry` 那套**库内轻量条目**区分：本轮做的是 `.taskboard/memory/*.md`，文件是真源。
+import {
+  MEMORY_SUBDIR, acceptMemoryEntry as acceptMemoryFileEntry, buildMemoryGuide, ensureProjectMemory,
+  memoryRefsOf, normalizeMemorySubdir, proposeMemoryEntry as proposeMemoryFileEntry, refreshMemoryIndex, scanProjectMemory,
+} from "../core/project-memory.mjs";
 import { taskSessionTitle, projectMainSessionTitle } from "../core/session-naming.mjs";
 // 卡 `-264`（R188）：派发目标解析 —— 「优先复用已绑定空闲会话，无则新建 + 首次授权」，纯逻辑 + 注入探活。
 import { pickDispatchTarget, buildReuseDirective, buildAuthorizationDirective } from "../core/dispatch-target.mjs";
@@ -216,6 +222,48 @@ async function tryHostOpenFile(store, absPath) {
   } catch (error) {
     return { attempted: true, opened: false, via: null, reason: error?.code ?? error?.message ?? "host-file-open-failed" };
   }
+}
+
+/**
+ * 卡 `-299`（R193）· 项目记忆「文件真源」的配置解析与视图。
+ *
+ * 口径：
+ *   · 目录**只允许工作区内相对路径**（`normalizeMemorySubdir`）；绝对路径 / `..` 一律拒；
+ *   · 配置存在 `envConfig.memoryDir`（与 `envConfig.docsDir` 同族，**不动 schema**）；
+ *   · 视图里 `dir` 是绝对路径（人要能直接去看），`subdir` 是相对路径（回传给写入端点用）。
+ *   · 历史配置若已非法（手改库 / 老版本写坏）⇒ 回落到默认，并显式标 `overrideInvalid` ——
+ *     **不静默用坏值**，也不让配置页一打开就 500。
+ */
+function memorySettingsOf(store, projectId) {
+  const envConfig = store.getProjectSettings(projectId)?.envConfig ?? {};
+  const raw = typeof envConfig.memoryDir === "string" ? envConfig.memoryDir.trim() : "";
+  if (!raw) return { subdir: MEMORY_SUBDIR, isOverride: false, overrideInvalid: false, raw: null };
+  const rel = normalizeMemorySubdir(raw);
+  if (!rel) return { subdir: MEMORY_SUBDIR, isOverride: false, overrideInvalid: true, raw };
+  return { subdir: rel, isOverride: true, overrideInvalid: false, raw };
+}
+
+function projectMemoryView({ store, project, subdir }) {
+  const ws = project.workspacePath ?? null;
+  const scan = scanProjectMemory({ workspacePath: ws, subdir });
+  const refs = memoryRefsOf(scan, { subdir });
+  const index = scan.files.find((f) => f.name === "README.md") ?? null;
+  const rel = (normalizeMemorySubdir(subdir) ?? MEMORY_SUBDIR).split(path.sep).join("/");
+  return {
+    project: project.id,
+    workspacePath: ws,
+    subdir: rel,
+    dir: scan.dir ?? null,
+    exists: Boolean(scan.exists),
+    files: scan.files,
+    refs,
+    index: index
+      ? { updated: index.updated, digest: index.digest, digestShort: index.digestShort, digestMatches: index.digestMatches }
+      : null,
+    lastGeneratedAt: index?.updated ?? null,
+    errors: scan.errors,
+    extra: scan.extra,
+  };
 }
 
 /**
@@ -2761,14 +2809,131 @@ export function createApiRouter({ store, aiElaborator, events, executorProbe = d
         try { store.recordAudit({ actor: body?.createdBy ?? "agent:board", action: "memory-upsert", target: project.id, allowed: true, reason: created ? "created" : "updated", detail: `${entry.id} ${entry.scope}/${entry.kind} ${entry.provenance}` }); } catch { /* ignore */ }
         return { status: created ? 201 : 200, payload: { entry, created, note: entry.confidence === "proposed" ? "已写入待确认（proposed）：人 accept 后才会被召回" : null } };
       }
-      throw new TbError("USAGE_ERROR", "memory 仅支持 GET（列表+召回预览）/ POST（propose 一条）");
+      if (method === "PUT") {
+        // 卡 `-299`：改**文件真源**的记忆目录（`envConfig.memoryDir`）。空 / null ⇒ 恢复默认。
+        // 先校验再写库：一个「存进去但用不了」的路径比不存更糟（同 `/docs` PUT 的口径）。
+        const next = body.dir;
+        if (next !== undefined && next !== null && typeof next !== "string") throw new TbError("USAGE_ERROR", "dir 必须是字符串或 null");
+        const current = store.getProjectSettings(project.id).envConfig ?? {};
+        const envConfig = { ...current };
+        const raw = String(next ?? "").trim();
+        if (!raw) delete envConfig.memoryDir;
+        else {
+          const rel = normalizeMemorySubdir(raw);
+          if (!rel) throw new TbError("MEMORY_SUBDIR_INVALID", "记忆目录只允许工作区内的相对路径（不许绝对路径 / 含 .. ）", { dir: raw });
+          envConfig.memoryDir = rel.split(path.sep).join("/");
+        }
+        store.saveProjectSettings(project.id, { envConfig });
+        const view = projectMemoryView({ store, project, subdir: envConfig.memoryDir ?? null });
+        try {
+          store.recordAudit({
+            actor: body.actor ?? "human", action: "memory-set-dir", target: project.id, allowed: true,
+            reason: view.subdir, detail: JSON.stringify({ override: envConfig.memoryDir ?? null, isDefault: !envConfig.memoryDir }),
+          });
+        } catch { /* 审计失败不影响保存 */ }
+        return { status: 200, payload: view };
+      }
+      throw new TbError("USAGE_ERROR", "memory 仅支持 GET（列表+召回预览）/ POST（propose 一条）/ PUT（改文件记忆目录 dir）");
     }
+    // ---------------- 项目记忆 · **文件真源**（卡 `-299` / 需求 `R193` / FR-116 ②③④⑤⑥） ----------------
+    // 与上面「库内轻量条目」是两套东西：
+    //   · 上面 `/memory`：库里 `memory_entries` 表，供 `recallMemory` 拼装载块；
+    //   · 这里 `/memory/files` 等：`<工作区>/.taskboard/memory/*.md`，**文件是真源、库里不存正文**。
+    // 写入规则（硬）：agent 只能提 `proposed`（证据必填）；已 `accepted` 的条目不得覆盖（409 + 当前 digest）。
+    const memoryGuard = (project, subdir) => {
+      if (!project.workspacePath) throw new TbError("PROJECT_WORKSPACE_MISSING", "该项目未配置工作区目录：项目记忆落在工作区的 `.taskboard/memory/`，先补 workspacePath");
+      if (!normalizeMemorySubdir(subdir)) throw new TbError("MEMORY_SUBDIR_INVALID", "记忆目录只允许工作区内的相对路径", { subdir });
+    };
+    const throwMemoryResult = (r, fallback = "项目记忆操作失败") => {
+      throw new TbError(r.code ?? "DATA_ERROR", r.message ?? fallback, r);
+    };
+    const projectMemoryFilesRoute = /^\/api\/projects\/([^/]+)\/memory\/files$/.exec(pathname);
+    if (projectMemoryFilesRoute) {
+      if (method !== "GET") throw new TbError("USAGE_ERROR", "memory/files 仅支持 GET");
+      const project = store.requireProject(decodeURIComponent(projectMemoryFilesRoute[1]));
+      const cfg = memorySettingsOf(store, project.id);
+      memoryGuard(project, cfg.subdir);
+      const view = projectMemoryView({ store, project, subdir: cfg.subdir });
+      return { status: 200, payload: { ...view, isOverride: cfg.isOverride, overrideInvalid: cfg.overrideInvalid, guide: buildMemoryGuide({ projectId: project.id, refs: view.refs, subdir: cfg.subdir }) } };
+    }
+    const projectMemoryInitRoute = /^\/api\/projects\/([^/]+)\/memory\/init$/.exec(pathname);
+    if (projectMemoryInitRoute) {
+      if (method !== "POST") throw new TbError("USAGE_ERROR", "memory/init 仅支持 POST");
+      const project = store.requireProject(decodeURIComponent(projectMemoryInitRoute[1]));
+      const cfg = memorySettingsOf(store, project.id);
+      memoryGuard(project, cfg.subdir);
+      const ensured = ensureProjectMemory({ workspacePath: project.workspacePath, subdir: cfg.subdir, date: body.date, provenance: "human" });
+      const refreshed = refreshMemoryIndex({ workspacePath: project.workspacePath, subdir: cfg.subdir, date: body.date });
+      try {
+        store.recordAudit({ actor: body.actor ?? "human", action: "memory-init", target: project.id, allowed: true, reason: ensured.dir, detail: JSON.stringify({ created: ensured.created, kept: ensured.existing, indexChanged: refreshed.changed }) });
+      } catch { /* 审计失败不影响结果 */ }
+      return { status: 200, payload: { ...projectMemoryView({ store, project, subdir: cfg.subdir }), created: ensured.created, existing: ensured.existing, indexChanged: refreshed.changed } };
+    }
+    const projectMemoryProposeRoute = /^\/api\/projects\/([^/]+)\/memory\/entries\/propose$/.exec(pathname);
+    if (projectMemoryProposeRoute) {
+      if (method !== "POST") throw new TbError("USAGE_ERROR", "memory/entries/propose 仅支持 POST");
+      const project = store.requireProject(decodeURIComponent(projectMemoryProposeRoute[1]));
+      const cfg = memorySettingsOf(store, project.id);
+      memoryGuard(project, cfg.subdir);
+      const r = proposeMemoryFileEntry({
+        workspacePath: project.workspacePath, subdir: cfg.subdir,
+        file: body.file, key: body.key, title: body.title, text: body.text ?? body.body,
+        by: body.by ?? body.actor ?? "agent:board", evidence: body.evidence, date: body.date,
+      });
+      if (!r.ok) throwMemoryResult(r, "提议写入失败");
+      refreshMemoryIndex({ workspacePath: project.workspacePath, subdir: cfg.subdir, date: body.date });
+      try {
+        store.recordAudit({ actor: r.by, action: "memory-file-propose", target: project.id, allowed: true, reason: `${r.file}#${r.key}`, detail: JSON.stringify({ digest: r.digest, evidence: (body.evidence ?? []).length }) });
+      } catch { /* 同上 */ }
+      return { status: 201, payload: { ...r, view: projectMemoryView({ store, project, subdir: cfg.subdir }) } };
+    }
+    const projectMemoryEntryAcceptRoute = /^\/api\/projects\/([^/]+)\/memory\/entries\/accept$/.exec(pathname);
+    if (projectMemoryEntryAcceptRoute) {
+      if (method !== "POST") throw new TbError("USAGE_ERROR", "memory/entries/accept 仅支持 POST");
+      const project = store.requireProject(decodeURIComponent(projectMemoryEntryAcceptRoute[1]));
+      const cfg = memorySettingsOf(store, project.id);
+      memoryGuard(project, cfg.subdir);
+      const r = acceptMemoryFileEntry({
+        workspacePath: project.workspacePath, subdir: cfg.subdir,
+        file: body.file, key: body.key, by: body.by ?? body.actor ?? "human", date: body.date,
+      });
+      if (!r.ok) throwMemoryResult(r, "确认失败");
+      refreshMemoryIndex({ workspacePath: project.workspacePath, subdir: cfg.subdir, date: body.date });
+      try {
+        store.recordAudit({ actor: r.by ?? "human", action: "memory-file-accept", target: project.id, allowed: true, reason: `${r.file}#${r.key}`, detail: JSON.stringify({ changed: Boolean(r.changed), digest: r.digest }) });
+      } catch { /* 同上 */ }
+      return { status: 200, payload: { ...r, view: projectMemoryView({ store, project, subdir: cfg.subdir }) } };
+    }
+    const projectMemoryRefreshRoute = /^\/api\/projects\/([^/]+)\/memory\/refresh-index$/.exec(pathname);
+    if (projectMemoryRefreshRoute) {
+      if (method !== "POST") throw new TbError("USAGE_ERROR", "memory/refresh-index 仅支持 POST");
+      const project = store.requireProject(decodeURIComponent(projectMemoryRefreshRoute[1]));
+      const cfg = memorySettingsOf(store, project.id);
+      memoryGuard(project, cfg.subdir);
+      const r = refreshMemoryIndex({ workspacePath: project.workspacePath, subdir: cfg.subdir, date: body.date });
+      if (r.reason === "MEMORY_DIR_MISSING") throw new TbError("MEMORY_DIR_MISSING", "记忆目录还没建：先 POST /memory/init 生成六份文件，再重建索引", { dir: r.scan?.dir ?? null });
+      try {
+        store.recordAudit({ actor: body.actor ?? "human", action: "memory-index-refresh", target: project.id, allowed: true, reason: r.changed ? "changed" : "unchanged", detail: JSON.stringify({ digest: r.digest }) });
+      } catch { /* 同上 */ }
+      return { status: 200, payload: { changed: r.changed, digest: r.digest, view: projectMemoryView({ store, project, subdir: cfg.subdir }) } };
+    }
+    // 注意顺序：`/memory/:id/accept` 的正则 `([^/]+)/accept` 会把 `/memory/entries/accept` 也匹配上
+    // （把 `entries` 当成库内条目 id）。所以它必须排在文件条目的 `entries/*` 路由**之后**。
     const projectMemoryAcceptRoute = /^\/api\/projects\/([^/]+)\/memory\/([^/]+)\/accept$/.exec(pathname);
     if (projectMemoryAcceptRoute) {
       if (method !== "POST") throw new TbError("USAGE_ERROR", "memory accept 仅支持 POST");
       store.requireProject(decodeURIComponent(projectMemoryAcceptRoute[1]));
       const result = store.acceptMemoryEntry(decodeURIComponent(projectMemoryAcceptRoute[2]), { actor: body?.actor ?? "human" });
       return { status: 200, payload: result };
+    }
+    const projectMemoryGuideRoute = /^\/api\/projects\/([^/]+)\/memory\/guide$/.exec(pathname);
+    if (projectMemoryGuideRoute) {
+      if (method !== "GET") throw new TbError("USAGE_ERROR", "memory/guide 仅支持 GET");
+      const project = store.requireProject(decodeURIComponent(projectMemoryGuideRoute[1]));
+      const cfg = memorySettingsOf(store, project.id);
+      memoryGuard(project, cfg.subdir);
+      const view = projectMemoryView({ store, project, subdir: cfg.subdir });
+      return { status: 200, payload: { project: project.id, subdir: view.subdir, refs: view.refs, guide: buildMemoryGuide({ projectId: project.id, refs: view.refs, subdir: cfg.subdir }) } };
     }
     // FR-82：项目事件流（跨任务按全库游标；FR-81 的订阅推送数据源）
     const projectEventsRoute = /^\/api\/projects\/([^/]+)\/events$/.exec(pathname);

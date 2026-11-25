@@ -119,6 +119,15 @@ export const ERROR_CATEGORY = Object.freeze({
   EXECUTOR_NOT_CLI: EXIT.USAGE,
   // 卡 `-237`（R173）：同一个库同一时刻只允许一个写者；follower 的所有写操作一律 409。
   FOLLOWER_READ_ONLY: EXIT.CONFLICT,
+  // 卡 `-299`（R193 · FR-116 ③）：项目记忆 **已 accepted 的条目不许覆盖** —— 冲突类（409），
+  // 回包必须带当前 digest，让人能判断「他读到的是哪一版」；原文件一个字节都不动。
+  MEMORY_CONFLICT: EXIT.CONFLICT,
+  // 条目不存在 / 没带 status（无法确认是 proposed）—— 数据错误，不是用法问题（先按 proposed 重写）。
+  MEMORY_NOT_PROPOSED: EXIT.DATA,
+  // 记忆目录还没建（先 init 再来写索引）
+  MEMORY_DIR_MISSING: EXIT.DATA,
+  // 子目录非法（绝对路径 / 含 `..`）—— 用法错误：只允许工作区内相对路径
+  MEMORY_SUBDIR_INVALID: EXIT.USAGE,
 });
 
 /** 领域错误：带 code / 退出码 / 可选细节。 */

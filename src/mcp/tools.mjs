@@ -27,6 +27,9 @@ import { matchProjectForCwd } from "../core/binding.mjs";
 import { markAcceptance, acceptanceFlag } from "../core/acceptance.mjs";
 import { EVIDENCE_KINDS, EVIDENCE_REF_KINDS, artifactRefKindProblems } from "../core/evidence.mjs";
 import { ticketStage } from "../core/ticket-stage.mjs";
+// 卡 `-299`（R193 · FR-116 ⑥）：`project_info` 带 `memory.refs[]`、`norm_get { norm: "project-memory" }` 给引导语。
+// 两者都**纯读**：只 `scanProjectMemory`（读盘），不 ensure 目录、不建文件、不写库。
+import { MEMORY_SUBDIR, buildMemoryGuide, memoryRefsOf, normalizeMemorySubdir, scanProjectMemory } from "../core/project-memory.mjs";
 
 /** 包根目录（仓库里 = 仓库根；npm 包里 = package 根）。`spec/norms` 在两处都随包存在。 */
 export const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -114,6 +117,7 @@ function buildNormNotice(contract) {
     `本流程使用的规范：spec/norms/flow.md @ v${flow?.version ?? "?"}（digest ${short}）`,
     "你可以：",
     '  · 查看：norm_get { norm: "flow" }        ← 一屏读完',
+    '  · 项目记忆：norm_get { norm: "project-memory" } ← 读顺序 + memoryRefs[]（文件是真源，agent 只能提 proposed）',
     "  · 替换：把自有规范放到 <workspace>/AGENTS.md（由 norm:project 叠加）",
     "  · 只改参数：verifyCommand / workspacePath / notApplicable（3 类白名单）",
     "⚠ 八步顺序与四道门（人工校验/归因/授权/评审）不可覆盖；done 只能人点。",
@@ -145,6 +149,25 @@ export function flowStart({ store }, args = {}) {
   };
 }
 
+/**
+ * 卡 `-299`（R193 · FR-116 ⑥）：项目记忆（**文件真源**）只读摘要 —— 一文件一条 `memoryRefs[]`。
+ * 只读：`scanProjectMemory` 读盘，不建目录、不写盘、不写库（与只读四工具的约束一致）。
+ */
+function memoryRefsFor(store, project) {
+  const envConfig = store.getProjectSettings(project.id)?.envConfig ?? {};
+  const raw = typeof envConfig.memoryDir === "string" ? envConfig.memoryDir.trim() : "";
+  const subdir = normalizeMemorySubdir(raw) ?? MEMORY_SUBDIR;
+  const scan = scanProjectMemory({ workspacePath: project.workspacePath ?? null, subdir });
+  const refs = memoryRefsOf(scan, { subdir });
+  return {
+    subdir: subdir.split(path.sep).join("/"),
+    dir: scan.dir ?? null,
+    exists: Boolean(scan.exists),
+    refs,
+    errors: scan.errors,
+  };
+}
+
 export function projectInfo({ store }, args = {}) {
   const { project } = resolveProject(store, args);
   const { tasks, items, docs, gaps } = projectGaps(store, project);
@@ -154,6 +177,8 @@ export function projectInfo({ store }, args = {}) {
     contract: { version: snap.snapshot.contractVersion, baseline: snap.baseline?.contractVersion ?? null, stale: snap.stale, changed: snap.changed },
     counts: { tasks: tasks.length, tasksByStatus: countBy(tasks), requirements: items.length, requirementsByStatus: countBy(items), requirementDocs: docs.length },
     gaps,
+    // FR-116 ⑥：记忆条目级索引（条目数 = 文件数；路径全为工作区内相对路径）
+    memory: memoryRefsFor(store, project),
   };
 }
 
@@ -163,7 +188,22 @@ export function normGet({ store }, args = {}) {
     const { project } = resolveProject(store, args);
     return readProjectNorm(project);
   }
-  const allowed = [...NORM_IDS, "project"];
+  // 卡 `-299`（R193）：项目记忆引导语 —— 告诉 agent 去哪读、怎么提（proposed 才能写）。
+  if (norm === "project-memory") {
+    const { project } = resolveProject(store, args);
+    const m = memoryRefsFor(store, project);
+    return {
+      norm: "project-memory",
+      project: project.id,
+      subdir: m.subdir,
+      dir: m.dir,
+      exists: m.exists,
+      refs: m.refs,
+      errors: m.errors,
+      guide: buildMemoryGuide({ projectId: project.id, refs: m.refs, subdir: m.subdir }),
+    };
+  }
+  const allowed = [...NORM_IDS, "project", "project-memory"];
   if (!allowed.includes(norm)) throw fail("NORM_NOT_FOUND", `未知规范：${norm || "(空)"}`, { allowed });
   let norms;
   try { norms = loadNorms(NORMS_DIR); }
@@ -679,12 +719,12 @@ export const TOOLS = Object.freeze([
   },
   {
     name: "norm_get",
-    description: "取机器规范正文（只读）：flow / card-update / doc-editing / acceptance / project-defaults；norm=\"project\" 取项目自有补充（<workspace>/AGENTS.md）。",
+    description: "取机器规范正文（只读）：flow / card-update / doc-editing / acceptance / project-defaults；norm=\"project\" 取项目自有补充（<workspace>/AGENTS.md）；norm=\"project-memory\" 取项目记忆引导语 + memoryRefs[]。",
     inputSchema: ok({
       type: "object",
       required: ["norm"],
       properties: {
-        norm: { type: "string", description: "规范 id，或 project（项目侧补充）" },
+        norm: { type: "string", description: "规范 id，或 project（项目侧补充）/ project-memory（项目记忆引导语）" },
         project: { type: "string", description: "norm=project 时的项目 id（省略按 cwd 匹配）" },
         cwd: { type: "string", description: "工作目录（默认进程 cwd）" },
       },
