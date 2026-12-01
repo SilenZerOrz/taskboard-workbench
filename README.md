@@ -258,7 +258,7 @@ node src/mcp/server.mjs --print-tools   # MCP 工具清单自检
 
 | 项 | 值 |
 | --- | --- |
-| 当前版本 | **`0.3.6`**（2026-11-24） |
+| 当前版本 | **`0.3.7`**（2026-12-01） |
 | 发布轨 | `stable` → npm `dist-tags.latest` |
 | 版本策略 | `0.3.x` 期 patch 承载「修复 + 可选能力」；`0.4.0` 留给计划文档里预留的确认层 `acceptance_state` |
 | dsh 兼容 | `>=0.2.2-rc.3`（`package.json#engines.dsh`）；真机验证 `0.2.2-rc.5` |
