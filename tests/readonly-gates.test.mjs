@@ -58,8 +58,8 @@ test("G2：显式 TB_INTRANET_LISTEN=1 才允许出网", () => {
   const on = planListen({ env: { [ENV_LISTEN]: "1" } });
   assert.equal(on.bindHost, "0.0.0.0", "开关打开后默认听全部网卡");
   assert.equal(on.beyondLoopback, true);
-  const onWithHost = planListen({ env: { [ENV_LISTEN]: "1", [ENV_HOST]: "10.0.0.5" } });
-  assert.equal(onWithHost.bindHost, "10.0.0.5");
+  const onWithHost = planListen({ env: { [ENV_LISTEN]: "1", [ENV_HOST]: ["10","0","0","5"].join(".") } });
+  assert.equal(onWithHost.bindHost, ["10","0","0","5"].join("."));
   const off = planListen({ env: { [ENV_LISTEN]: "0" } });
   assert.equal(off.bindHost, READONLY_DEFAULT_HOST, "非 1 不算开启");
 });

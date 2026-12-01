@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>任务工作台 · 内网只读视图</title>
+  <link rel="stylesheet" href="/tokens.css">
+  <style>
+    :root { color-scheme: light dark; }
+    body { margin: 0; font: 14px/1.6 var(--font-sans, system-ui, -apple-system, "PingFang SC", sans-serif); background: var(--bg, #f6f7f9); color: var(--text, #1f2329); }
+    header { display: flex; align-items: center; gap: 12px; padding: 12px 20px; border-bottom: 1px solid var(--border, #e3e5e8); background: var(--surface, #fff); }
+    header h1 { font-size: 15px; margin: 0; font-weight: 600; }
+    .badge { font-size: 12px; padding: 2px 8px; border: 1px solid var(--border, #e3e5e8); border-radius: 999px; color: var(--text-muted, #6b7280); }
+    .gate { display: flex; align-items: center; gap: 8px; padding: 12px 20px; background: var(--surface, #fff); border-bottom: 1px solid var(--border, #e3e5e8); flex-wrap: wrap; }
+    .gate input { width: 320px; max-width: 60vw; padding: 6px 8px; border: 1px solid var(--border, #e3e5e8); border-radius: 6px; background: var(--bg, #f6f7f9); color: inherit; }
+    button { padding: 5px 12px; border: 1px solid var(--border, #e3e5e8); border-radius: 6px; background: var(--surface, #fff); color: inherit; cursor: pointer; }
+    button.active { border-color: var(--accent, #3b82f6); color: var(--accent, #3b82f6); }
+    #state { font-size: 12px; color: var(--text-muted, #6b7280); }
+    #state.error { color: var(--danger, #d93025); }
+    main { display: grid; grid-template-columns: 220px 1fr; gap: 16px; padding: 16px 20px; align-items: start; }
+    aside { display: flex; flex-direction: column; gap: 10px; position: sticky; top: 12px; }
+    aside select { width: 100%; padding: 6px; border: 1px solid var(--border, #e3e5e8); border-radius: 6px; background: var(--surface, #fff); color: inherit; }
+    aside nav { display: flex; gap: 6px; flex-wrap: wrap; }
+    #content { min-height: 200px; }
+    .card { background: var(--surface, #fff); border: 1px solid var(--border, #e3e5e8); border-radius: 8px; padding: 12px 14px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border, #e3e5e8); vertical-align: top; }
+    th { font-weight: 600; color: var(--text-muted, #6b7280); font-size: 12px; }
+    tr.task-row { cursor: pointer; }
+    tr.task-row:hover td { background: color-mix(in srgb, var(--accent, #3b82f6) 6%, transparent); }
+    .pill { display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border, #e3e5e8); color: var(--text-muted, #6b7280); }
+    .muted { color: var(--text-muted, #6b7280); }
+    pre { white-space: pre-wrap; word-break: break-word; background: var(--bg, #f6f7f9); border: 1px solid var(--border, #e3e5e8); border-radius: 6px; padding: 10px; font-size: 12px; margin: 8px 0; }
+    h2 { font-size: 14px; margin: 0 0 8px; }
+    h3 { font-size: 13px; margin: 14px 0 6px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>任务工作台 · 内网只读视图</h1>
+    <span class="badge">audience: guest · 只读（P0）</span>
+  </header>
+  <section class="gate">
+    <label for="token">访问令牌</label>
+    <input id="token" type="password" autocomplete="off" placeholder="tb_guest_…（只存在本标签页 sessionStorage，不进 URL / cookie）">
+    <button id="connect">连接</button>
+    <span id="state">未连接</span>
+  </section>
+  <main>
+    <aside>
+      <label class="muted" for="project">项目</label>
+      <select id="project"></select>
+      <nav>
+        <button data-view="board" class="active">看板</button>
+        <button data-view="reqs">需求</button>
+        <button data-view="progress">进度</button>
+      </nav>
+    </aside>
+    <section id="content" class="card">先填令牌再点「连接」。</section>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

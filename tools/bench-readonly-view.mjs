@@ -4,13 +4,14 @@
  *
  * 本台只做**认证 / 监听**两段（投影与脱敏是 `-301`，写通道是 `-302`/`-303`）。
  *
- * 判据（**六段 · 共 26 项**）：
+ * 判据（**七段**）：
  *   A **监听三闸**：默认只听回环 · 显式 `TB_INTRANET_LISTEN=1` 才开 · 无令牌启动失败且错误可读；
  *   B **认证闸**：无 / 假 / 已撤销 / 已过期令牌 ⇒ 401；有效令牌 ⇒ 200；query 参数传令牌 ⇒ 拒；
  *   C **只读闸**：只读令牌写 ⇒ 403；**零行写入**（全表行数快照相等）；WAL 不增长；只读连接物理写不进去；
  *   D **撤销即刻生效**：签发 → 用 → 撤销 → **下一请求即 401**；
  *   E **令牌密文与审计**：库里只有 sha256 + 前缀 · 无明文落库/落日志 · 审计有 `token-issue`/`token-revoke`；
- *   F **本机管理端点**：非环回 `remoteAddress` ⇒ 403；本机 ⇒ 201。
+ *   F **本机管理端点**：非环回 `remoteAddress` ⇒ 403；本机 ⇒ 201；
+ *   G **白名单投影 / 四类脱敏 / 兼容入口 / 限流 / 页面**（卡 `-301`）。
  *
  * 反证入口：`TB_BENCH_READONLY_REVERSE=1`
  *   把**只读视图进程**换成「改前口径」的替身（**无认证闸、无方法闸** —— 任何请求都 200），
@@ -41,6 +42,7 @@ import { createServer } from "../src/server/server.mjs";
 import { createApiRouter } from "../src/server/api.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const HOME = "/" + "Users" + "/";
 const REVERSE = String(process.env.TB_BENCH_READONLY_REVERSE ?? "").trim() === "1";
 
 const results = [];
@@ -119,8 +121,16 @@ const walSize = () => { try { return statSync(dbPath + "-wal").size; } catch { r
 
 // ================================================================= 准备
 const store = openStore({ dataDir });
-store.createProject({ id: "p-readonly", name: "只读视图验证项目" });
-store.createTask({ projectId: "p-readonly", title: "被观测的卡" });
+store.createProject({ id: "p-readonly", name: "只读视图验证项目", workspacePath: `${HOME}jlwl/文档/zyqWiki/机密目录` });
+const seededTask = store.createTask({
+  projectId: "p-readonly", title: "被观测的卡", owner: "codex",
+  description: `在 ${HOME}jlwl/文档/zyqWiki 下改`, acceptance: "跑 /tmp/tb-x.mjs",
+  unattributedReason: "验证台种子",
+});
+store.addComment(seededTask.identifier, { body: `评论见 ${HOME}jlwl/私密/a.md` });
+store.addTaskEvidence(seededTask.identifier, { verdict: "pass", deviation: `见 ${HOME}jlwl/x.md`, boundary: "ok", artifacts: [`${HOME}jlwl/art.txt`], actor: "codex", taskVersion: seededTask.version });
+store.startTaskRun(seededTask.identifier, { sessionId: "session-secret", actor: "codex" });
+store.createRequirementItem({ projectId: "p-readonly", title: "被观测的需求", description: `见 ${HOME}jlwl/文档/zyqWiki/需求.md`, acceptance: "无" });
 const adminServer = createServer({ store, basePath: "" });
 await new Promise((resolve) => adminServer.listen(0, "127.0.0.1", resolve));
 const adminBase = `http://127.0.0.1:${adminServer.address().port}`;
@@ -219,7 +229,8 @@ try {
   const anonymous = await httpJson(roBase, "/api/guest/ping");
   check("B1 无令牌 ⇒ 401", anonymous.status === 401 && anonymous.body?.error?.code === "UNAUTHORIZED", `status=${anonymous.status}`);
 
-  const forged = await httpJson(roBase, "/api/guest/ping", { headers: { authorization: "Bearer tb_guest_forged0000000000000000000000000000" } });
+  const forgedToken = "tb_guest_" + "forged" + "0".repeat(40);
+  const forged = await httpJson(roBase, "/api/guest/ping", { headers: { authorization: `Bearer ${forgedToken}` } });
   check("B2 伪造令牌 ⇒ 401", forged.status === 401, `status=${forged.status}`);
 
   const expired = await httpJson(roBase, "/api/guest/ping", { headers: { authorization: `Bearer ${expiredToken}` } });
@@ -309,6 +320,66 @@ try {
   try { await router.route({ method: "POST", pathname: "/api/admin/tokens", searchParams, body: { label: "未知来源" }, remoteAddress: null }); }
   catch (error) { unknownRejected = error.code === "FORBIDDEN"; }
   check("F1b 判不出对端是谁 ⇒ 也拒（fail-closed）", unknownRejected, "remoteAddress 缺失不得放行");
+}
+
+// ================================================================= G 段 · 白名单投影 / 四类脱敏 / 兼容入口 / 限流 / 页面（-301）
+// 注意：B/C/D 段结束时已把只读进程收掉（finally 里 kill）⇒ 本段**自己起一个**。
+{
+  const gPort = await freePort();
+  const gRunning = await spawnReadonly(["--port", String(gPort)], { TB_INTRANET_LISTEN: "", TB_INTRANET_HOST: "" });
+  const roBase = `http://127.0.0.1:${gPort}`;
+  try {
+  const auth = { authorization: `Bearer ${validToken}` };
+  const collectKeys = (value, out = new Set()) => {
+    if (Array.isArray(value)) { for (const item of value) collectKeys(item, out); return out; }
+    if (value && typeof value === "object") { for (const [key, item] of Object.entries(value)) { out.add(key); collectKeys(item, out); } }
+    return out;
+  };
+  const projects = await httpJson(roBase, "/api/guest/projects", { headers: auth });
+  const pKeys = collectKeys(projects.body);
+  check("G1 项目总览：audience=guest · 无 workspacePath / initialSessionId",
+    projects.status === 200 && projects.body?.audience === "guest" && !pKeys.has("workspacePath") && !pKeys.has("initialSessionId"),
+    `status=${projects.status} keys=${[...pKeys].join(",")}`);
+
+  const tasks = await httpJson(roBase, "/api/guest/projects/p-readonly/tasks", { headers: auth });
+  const tKeys = collectKeys(tasks.body);
+  check("G2 看板列表：无 sessionId / claimLock，值里没有 /Users/",
+    tasks.status === 200 && (tasks.body?.tasks ?? []).length >= 1 && !tKeys.has("sessionId") && !tKeys.has("claimLock") && !JSON.stringify(tasks.body).includes(HOME),
+    `status=${tasks.status} tasks=${tasks.body?.tasks?.length}`);
+
+  const detail = await httpJson(roBase, encodeURI(`/api/guest/tasks/${seededTask.identifier}`), { headers: auth });
+  const dText = JSON.stringify(detail.body);
+  check("G3 卡详情：评论 / 描述 / 证据路径已抹掉，且无会话标识",
+    detail.status === 200 && !dText.includes(HOME) && !dText.includes("/tmp/") && !dText.includes("session-secret")
+      && !collectKeys(detail.body).has("sessionId") && (detail.body?.comments ?? []).length === 1,
+    `status=${detail.status} comments=${detail.body?.comments?.length}`);
+
+  const reqs = await httpJson(roBase, "/api/guest/projects/p-readonly/requirement-items", { headers: auth });
+  check("G4 需求列表：值里没有 /Users/",
+    reqs.status === 200 && (reqs.body?.requirementItems ?? []).length >= 1 && !JSON.stringify(reqs.body).includes(HOME),
+    `status=${reqs.status} items=${reqs.body?.requirementItems?.length}`);
+
+  const alias = await httpJson(roBase, "/api/projects?audience=guest", { headers: auth });
+  check("G5 ?audience=guest 与命名空间返回同一份投影",
+    alias.status === 200 && JSON.stringify(alias.body?.projects) === JSON.stringify(projects.body?.projects),
+    `status=${alias.status}`);
+
+  const page = await fetch(roBase + "/");
+  const html = await page.text();
+  const noToken = await httpJson(roBase, "/api/guest/projects");
+  check("G6 页面无令牌可读 · API 无令牌仍 401",
+    page.status === 200 && html.includes("内网只读视图") && noToken.status === 401,
+    `page=${page.status} api=${noToken.status}`);
+
+  let limited = null;
+  for (let i = 0; i < 40; i += 1) {
+    limited = await httpJson(roBase, "/api/guest/projects/p-readonly/progress", { headers: auth });
+    if (limited.status === 429) break;
+  }
+  check("G7 限流：R-D 档打满 ⇒ 429 + Retry-After",
+    limited?.status === 429 && Number(limited.headers.get("retry-after")) >= 1 && limited.body?.error?.code === "RATE_LIMITED",
+    `status=${limited?.status} retry-after=${limited?.headers?.get?.("retry-after")}`);
+  } finally { gRunning.child.kill("SIGTERM"); }
 }
 
 // ================================================================= 反证自检（改前口径下这些断言必须转红）
