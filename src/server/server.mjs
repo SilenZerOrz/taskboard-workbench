@@ -15,6 +15,7 @@ import { TbError } from "../core/errors.mjs";
 import { openStore } from "../core/store.mjs";
 import { API_SCHEMA_VERSION, createApiRouter, httpStatusFor } from "./api.mjs";
 import { createEventHub } from "./events.mjs";
+import { MCP_EVENTS_PATH, MCP_PATH, createMcpHttpHandler, sseAuth } from "../mcp/http-transport.mjs";
 
 export const DEFAULT_PORT = 47830;
 export const DEFAULT_PROJECT_ID = "default";
@@ -93,9 +94,12 @@ export function stripBasePath(pathname, basePath) {
  * 构造 Node 请求处理器：独立服务与 DSH 宿主插件共用。
  * @param {{store: object, webDir?: string, basePath?: string, schemaVersion?: number}} options
  */
-export function createRequestHandler({ store, webDir = WEB_DIR, basePath = DEFAULT_BASE_PATH, schemaVersion = API_SCHEMA_VERSION, aiElaborator, events } = {}) {
+export function createRequestHandler({ store, webDir = WEB_DIR, basePath = DEFAULT_BASE_PATH, schemaVersion = API_SCHEMA_VERSION, aiElaborator, events, mcpLegacy = false } = {}) {
   if (!store) throw new Error("createRequestHandler 需要 store");
   const router = createApiRouter({ store, aiElaborator, events });
+  // 卡 `-302`（R194 · FR-117 P1-①）：MCP over HTTP 的传输层（与 stdio 同一批 handler）。
+  // 放在 handler 层而不是 router 里：router 只回 `{status,payload}`，而 SSE 需要裸 response。
+  const mcpHttp = createMcpHttpHandler({ store, source: "http:mcp", legacy: mcpLegacy });
 
   async function serveStatic(response, urlPath) {
     const relative = urlPath === "/" ? "index.html" : urlPath.replace(/^\/+/, "");
@@ -139,6 +143,24 @@ export function createRequestHandler({ store, webDir = WEB_DIR, basePath = DEFAU
 
       if (inner === "/api/events" && method === "GET" && events) {
         events.subscribe(response);
+        return;
+      }
+
+      // 卡 `-302`：MCP 的 SSE 通知端（**必须特判** —— router 拿不到裸 response，流不出来）。
+      // 认证先于订阅：没有令牌不许挂长连接（否则等于给内网一个免认证的事件广播）。
+      if (inner === MCP_EVENTS_PATH && method === "GET" && events) {
+        const auth = sseAuth(store, request.headers ?? {});
+        if (!auth.ok) { sendJson(response, auth.status, auth.payload, schemaVersion); return; }
+        events.subscribe(response);
+        return;
+      }
+
+      // 卡 `-302`：MCP 的 JSON-RPC 请求端（POST only；路径必须落 /api/ 前缀 —— 见设计稿 R-16）。
+      if (inner === MCP_PATH) {
+        const body = await readJsonBody(request);
+        const r = await mcpHttp({ method, headers: request.headers ?? {}, body });
+        for (const [name, value] of Object.entries(r.headers ?? {})) { try { response.setHeader(name, value); } catch { /* ignore */ } }
+        sendJson(response, r.status, r.payload ?? {}, schemaVersion);
         return;
       }
 

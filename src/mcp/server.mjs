@@ -20,9 +20,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { openStore } from "../core/store.mjs";
-import { TbError } from "../core/errors.mjs";
 import { TOOLS, TOOL_NAMES, PKG_ROOT } from "./tools.mjs";
-import { buildFlowBlock, readSkill } from "./flow-block.mjs";
+import { readSkill } from "./flow-block.mjs";
+import { createMcpDispatcher } from "./dispatch.mjs";
 
 const argv = process.argv.slice(2);
 const argOf = (name) => {
@@ -84,89 +84,17 @@ const send = (payload) => {
 const result = (id, value) => ({ jsonrpc: "2.0", id, result: value });
 const rpcError = (id, code, message, data) => ({ jsonrpc: "2.0", id, error: { code, message, ...(data === undefined ? {} : { data }) } });
 
-/** 工具错误 → `isError:true` 的 content（协议层没坏，是这次调用不成立）。 */
-const toolError = (error) => {
-  const body = error instanceof TbError
-    ? { error: { code: error.code, message: error.message, details: error.details ?? null } }
-    : { error: { code: "INTERNAL_ERROR", message: error?.message ?? String(error) } };
-  return { content: [{ type: "text", text: JSON.stringify(body, null, 2) }], isError: true };
-};
-
-function listTools() {
-  return ACTIVE_TOOLS.map((t) => ({
-    name: t.name,
-    description: t.description,
-    inputSchema: t.inputSchema,
-    annotations: t.annotations,
-  }));
-}
-
-async function handle(message) {
-  if (!message || typeof message !== "object" || Array.isArray(message)) return rpcError(null, -32600, "Invalid Request");
-  const { id, method, params } = message;
-  const isNotification = id === undefined || id === null;
-
-  if (method === "initialize") {
-    const requested = typeof params?.protocolVersion === "string" ? params.protocolVersion : DEFAULT_PROTOCOL;
-    return result(id, { protocolVersion: requested, capabilities: { tools: { listChanged: false }, prompts: { listChanged: false } }, serverInfo: SERVER_INFO });
-  }
-  if (typeof method === "string" && method.startsWith("notifications/")) return null;
-  if (method === "ping") return result(id, {});
-  if (method === "tools/list") return result(id, { tools: listTools() });
-  if (method === "tools/call") {
-    const name = params?.name;
-    const tool = ACTIVE_TOOLS.find((t) => t.name === name);
-    if (!tool) {
-      // 只读模式下「写工具存在但被关掉」与「工具根本不存在」必须分开报：
-      // 前者是**预期降级**（回滚开关生效），后者是客户端拼错了名字。
-      if (READ_ONLY && TOOLS.some((t) => t.name === name)) {
-        return result(id, toolError(new TbError(
-          "READ_ONLY_MODE",
-          `--read-only 已启用：写工具 ${name} 不可用（P3 回滚开关）。只读工具：${ACTIVE_NAMES.join(", ")}`,
-          { tool: name, readOnly: true, available: ACTIVE_NAMES },
-        )));
-      }
-      return rpcError(id, -32602, `Unknown tool: ${name ?? "(missing)"}`, { tools: ACTIVE_NAMES });
-    }
-    try {
-      const value = await tool.handler(ctx, params?.arguments ?? {});
-      return result(id, { content: [{ type: "text", text: JSON.stringify(value, null, 2) }], isError: false });
-    } catch (error) {
-      return result(id, toolError(error));
-    }
-  }
-  // ---- prompts：档 A「一键拉取装载块」 ----
-  // 与 `node scripts/tb-flow.mjs start` 共用 buildFlowBlock() ⇒ 两处输出**必须逐字节相同**（守卫测试钉住）。
-  if (method === "prompts/list") {
-    return result(id, {
-      prompts: [{
-        name: "taskboard.flow",
-        title: "任务看板主流程装载块",
-        description: "八步主流程 + 当前项目快照 + 本轮该先做的事（只读；与 `tb-flow start` 同源）",
-        arguments: [
-          { name: "project", description: "项目 id（省略则按 cwd 匹配）", required: false },
-          { name: "cwd", description: "工作目录（默认进程 cwd）", required: false },
-        ],
-      }],
-    });
-  }
-  if (method === "prompts/get") {
-    const name = params?.name;
-    if (name !== "taskboard.flow") return rpcError(id, -32602, `Unknown prompt: ${name ?? "(missing)"}`, { prompts: ["taskboard.flow"] });
-    const args = params?.arguments ?? {};
-    try {
-      const block = buildFlowBlock({ store: ctx.store, project: args.project, cwd: args.cwd });
-      return result(id, {
-        description: `任务看板主流程装载块（${block.project.id} · 契约 ${block.contract.version}）`,
-        messages: [{ role: "user", content: { type: "text", text: block.text } }],
-      });
-    } catch (error) {
-      return rpcError(id, -32603, error instanceof TbError ? `${error.code}: ${error.message}` : (error?.message ?? String(error)), error instanceof TbError ? { code: error.code, details: error.details ?? null } : undefined);
-    }
-  }
-  if (isNotification) return null;
-  return rpcError(id, -32601, `Method not found: ${method ?? "(missing)"}`);
-}
+// 卡 `-302`（R194 · FR-117 P1-①）：**同一批工具 handler** 抽到 `dispatch.mjs`，
+// stdio 只负责「喂 JSON-RPC 消息」—— 行为必须与抽离前**一字不变**（`--print-tools` 与 npm test 钉住）。
+const dispatcher = createMcpDispatcher({
+  store,
+  agentId: agent.id,
+  readOnly: READ_ONLY,
+  source: "stdio:mcp",
+  serverInfo: SERVER_INFO,
+});
+const listTools = () => dispatcher.listTools();
+const handle = (message) => dispatcher.handle(message);
 
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on("line", (line) => {
