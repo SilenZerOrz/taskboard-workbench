@@ -6,6 +6,30 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 每个版本对应一个 annotated tag（`vX.Y.Z`）与一条 GitHub Release；npm dist-tag 与 dsh 兼容区间随版本记录。
 
+## [0.4.0] - 2026-12-01
+
+> 主题：**多终端可写，但写只有一条路，并发不丢写** —— 写入护栏先行，再把 MCP 从 stdio 扩到 HTTP/SSE。
+> 版号口径：`0.4.0` 原留给确认层 `acceptance_state`；按 2026-12-01 决策先承载「多终端写通道」（新协议），
+> `acceptance_state` 顺延到 `0.4.x`。
+> 读数：`node --test` 全绿 · `bench-mcp-http` **18/18** · 反证 **2 红** · `release-precheck --scope all` **EXIT=0**。
+
+### 新增
+
+- **多终端写入策略（卡 `-303` / 需求 `R194`）** —— `updateTask` / `deleteTask` / `updateRequirementDoc` 的 CAS
+  **校验 `res.changes`**（0 行 ⇒ rollback + `409 VERSION_CONFLICT` + `currentVersion` + `changedFields`）；
+  `teamSetTaskStatus` 收 `expectedVersion` 与 `expectLock`，心跳/写回补 `CLAIM_LOST` 四值判据
+  （not-held / expired / stolen / 仍持有）；幂等键 24h（同键同参回首次结果、只落一行，同键不同参 409
+  `IDEMPOTENCY_KEY_REUSED`）；写侧 actor 只从令牌推导。**不改 schema**（幂等记录承载在既有审计表）。
+- **MCP over HTTP/SSE（卡 `-302` / 需求 `R194` / FR-117 P1）** —— `POST /api/mcp` 支持 JSON-RPC 与 SSE，
+  **复用 stdio 同一批 10 个 handler**（`src/mcp/dispatch.mjs`），不存在第二套语义；SSE 断连后订阅清零、不残留事务；
+  A 段网关 `src/net/mcp-gateway.mjs` 自开 socket、只转发、**零 sqlite 句柄**；认证与 scope 判定留在工作台侧。
+
+### 升级注意
+
+- **schema 仍 16**：本版不建表、不改列。
+- 内网写通道沿用 `0.3.9` 的开关口径：`TB_INTRANET_LISTEN=1` + 有效令牌；网关同样默认只听回环。
+- 回退到 `0.3.9` 不受影响（HTTP 传输是新增路由，旧版没有该入口）。
+
 ## [0.3.9] - 2026-12-01
 
 > 主题：**内网共享先只开一扇只读窗** —— 默认不出网；开了内网，没有令牌也开不了；能看到的数据只由白名单字段构成。

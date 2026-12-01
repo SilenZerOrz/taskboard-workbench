@@ -68,7 +68,7 @@
 | 团队协作 | 团队任务 ↔ 看板卡**只读映射**、执行引擎（`instruction` / `agent-teams` / `official`）、诊断（评审死锁 / 停滞 / 假阳性收敛） |
 | 双宿主 | web 与 desktop **共用同一份库**：写者租约 + 只读跟随条 + `dataDir` 自证 |
 | CLI | `tb` 命令（项目 / 任务 / 评论的 CRUD，JSON 输出 + 稳定退出码） |
-| MCP | **10 个工具**（只读 5 + 写 5）+ prompt `taskboard.flow`，stdio 传输 |
+| MCP | **10 个工具**（只读 5 + 写 5）+ prompt `taskboard.flow`；**stdio 与 HTTP/SSE（`POST /api/mcp`）双传输**，同一批 handler |
 | 项目记忆 | `<工作区>/.taskboard/memory/` 六份文件 + 可复算 digest；`proposed → accepted` 需人确认；配置页引导 + MCP `memoryRefs[]` |
 | 内网共享 | 独立只读进程（默认回环 / 显式开内网）+ 令牌（签发·撤销·过期·scope）+ 白名单投影脱敏 + 限流 + 独立只读页 |
 | DSH 插件 | `dsh.bundle.patch` + `dsh.client`（web 平台侧栏 / 布局 / 槽位注入），会话内「任务工作台」标签页 |
@@ -154,6 +154,20 @@ npm run mcp -- --data-dir "$TB_DATA_DIR"            # 同上，走 npm script
 传输是 **stdio + newline-delimited JSON-RPC 2.0**（MCP stdio transport）：
 **不占端口、不碰 `:3080`、不写 `~/.dsh/**`、不需要重载宿主**，每个 agent 会话一个进程。
 
+另一种传输是 **HTTP + SSE**（`POST /api/mcp`，0.4.0 新增）：内网 agent 不必起子进程，
+带令牌（`Authorization: Bearer`）直接连工作台；写请求可带 `Idempotency-Key`，同键同参重放回首次结果。
+工具面**与 stdio 完全同一批 handler**（`src/mcp/dispatch.mjs`），不存在第二套语义。
+
+```bash
+node tools/tb-mcp-http.mjs token create --label "小张 · 笔记本" --role agent --actor agent:zhang \
+     --scopes read:guest,comment,claim,progress,review   # 明文只在这一次回包
+node tools/tb-mcp-http.mjs probe --url http://127.0.0.1:47832
+node tools/tb-mcp-http.mjs start --port 47832          # A 段网关：自开 socket / 只转发 / 零 sqlite 句柄
+```
+
+认证与 scope 判定**在 B 段（工作台）**：令牌表只有 store 能读，A 段网关无法也不该查库 ⇒ 网关只做路与闸
+（监听 / 转发 / SSE / 上游可达）。
+
 ### 只读五件
 
 | 工具 | 用途 |
@@ -227,6 +241,8 @@ node scripts/tb-flow.mjs start --cwd /path/to/repo                # 缺项目时
 | `TB_INTRANET_HOST` | 开启内网时的监听地址 | `0.0.0.0`（仅在开关为 `1` 时生效） |
 | `TB_READONLY_PORT` | 内网只读进程端口 | `47831` |
 | `TB_TOKENS_DISABLED` | **逃生开关**：置 `1` 时只读进程不认令牌（仅本机调试，开内网前必须确认为空） | 关闭 |
+| `TB_MCP_PORT` | MCP A 段网关端口 | `47832` |
+| `TB_MCP_UPSTREAM` | MCP 网关转发到的上游（B 段）基址 | 本机插件前缀 |
 
 项目级配置（工作区路径、审批策略、执行者选择、会话关联、规范来源等）在 Web 看板的「配置」页里维护。
 
@@ -241,7 +257,7 @@ src/core/             存储、状态机、团队模板、执行编排、看护
 src/server/           HTTP API 与事件流
 src/host/             团队引擎与工具面
 src/mcp/              MCP 契约层（stdio server + 十个工具：只读五 / 写五 + prompt taskboard.flow）
-src/net/              内网只读进程（readonly-server）—— 自开 socket、物理只读连接，不写库
+src/net/              内网只读进程（readonly-server）与 MCP A 段网关（mcp-gateway）—— 自开 socket，不碰 SQLite
 skills/taskboard-flow/ 主流程技能包（八步 × 六栏 + 每步 references + 错误码 + 装载说明）
 scripts/tb-flow.mjs   `tb-flow` 开局装载块 CLI（start / snippet / check）
 web/                  本地 Web 看板（app.js / tokens.css / index.html）
@@ -265,9 +281,9 @@ node src/mcp/server.mjs --print-tools   # MCP 工具清单自检
 
 | 项 | 值 |
 | --- | --- |
-| 当前版本 | **`0.3.9`**（2026-12-01） |
+| 当前版本 | **`0.4.0`**（2026-12-01） |
 | 发布轨 | `stable` → npm `dist-tags.latest` |
-| 版本策略 | `0.3.x` 期 patch 承载「修复 + 可选能力」；`0.4.0` 留给计划文档里预留的确认层 `acceptance_state` |
+| 版本策略 | `0.4.x` 承载「新能力 + 新写协议」；`0.4.0` 用于**多终端写通道**（写入护栏 + MCP over HTTP），确认层 `acceptance_state` 顺延到 `0.4.x` |
 | dsh 兼容 | `>=0.2.2-rc.3`（`package.json#engines.dsh`）；真机验证 `0.2.2-rc.5` |
 | Node 要求 | `>= 22.5.0`（依赖 `node:sqlite`） |
 | 运行时依赖 | 无 |
