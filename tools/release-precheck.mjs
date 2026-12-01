@@ -48,6 +48,49 @@ export const L2 = [
 /** L3 白名单：公开默认标识，命中不算问题。 */
 export const L3_WHITELIST = ["jl-token"];
 
+/**
+ * 历史例外白名单（2026-12-01 · `0.3.9` 发布前引入 · 卡面口径「选项②：不改写历史，但例外必须可审计」）。
+ *
+ * 只登记「**已由后续提交修复、且不打算改写历史**」的历史命中。三条硬口径：
+ *   ① 必须 **commit 前缀 + 规则 id + 文件** 三者同时命中才放行 —— 只按规则 id 放行等于把门拆了；
+ *   ② 每条必须**真的命中**，否则视为「过期条目」直接阻断 —— 例外不许悄悄留着；
+ *   ③ 放行会**逐条打印**（`! 白名单` 行），不静默。
+ *
+ * 本文件自身也会被门禁扫描 ⇒ 条目里只写提交短号 / 规则 id / 仓库相对路径，不写任何敏感字面量。
+ */
+export const HISTORY_ALLOWLIST = [
+  {
+    commit: "91bdf68",
+    rule: "bearer",
+    file: "tools/bench-readonly-view.mjs",
+    reason: "示例 token 字面量；后续 eaab192 已改为运行时拼接，HEAD 树干净（--scope head 通过）",
+  },
+  {
+    commit: "91bdf68",
+    rule: "ip-10",
+    file: "tests/readonly-gates.test.mjs",
+    reason: "内网段字面量；后续 eaab192 已改为运行时拼接，HEAD 树干净（--scope head 通过）",
+  },
+];
+
+/**
+ * 判断一条历史命中是否被白名单覆盖（纯函数，便于单测）。
+ * @param {{ref?:string,file?:string,rules?:string[]}} hit
+ * @param {Array<{commit:string,rule:string,file:string}>} [allow]
+ * @returns {object|null} 命中的白名单条目（未命中返回 null）
+ */
+export function matchHistoryAllowlist(hit, allow = HISTORY_ALLOWLIST) {
+  const ref = String(hit?.ref ?? "").replace(/^history:/, "");
+  const file = String(hit?.file ?? "");
+  const rules = Array.isArray(hit?.rules) ? hit.rules : [];
+  for (const a of allow) {
+    if (a.file !== file) continue;
+    if (!rules.includes(a.rule)) continue;
+    if (ref === a.commit || ref.startsWith(a.commit)) return a;
+  }
+  return null;
+}
+
 /** 必被 .gitignore 覆盖的本地目录 / 文件（发布边界）。 */
 export const MUST_BE_IGNORED = ["docs/", ".archify/", ".data/", "AGENTS.md"];
 
@@ -177,10 +220,27 @@ function main(argv) {
 
   if (scope === "all" || scope === "head") findings.push(...scanRef("HEAD", "HEAD", problems));
 
+  const allowHits = [];
   if (scope === "all" || scope === "history") {
+    const usedAllow = new Set();
     for (const sha of historyRefs("HEAD")) {
       for (const hit of scanRef(sha, sha.slice(0, 7), problems)) {
-        if (hit.ref !== "HEAD") findings.push({ ...hit, ref: `history:${hit.ref}` });
+        if (hit.ref === "HEAD") continue; // HEAD 树由上一段单独扫描，避免历史段重复计数
+        const allow = matchHistoryAllowlist(hit);
+        if (allow) {
+          usedAllow.add(allow);
+          allowHits.push({ ...hit, allow });
+          continue;
+        }
+        findings.push({ ...hit, ref: `history:${hit.ref}` });
+      }
+    }
+    // ② 过期条目必须阻断：例外不许悄悄留着（规则/文件改名后它就不再守任何东西）
+    for (const a of HISTORY_ALLOWLIST) {
+      if (!usedAllow.has(a)) {
+        problems.push(
+          `历史白名单过期：${a.commit} · ${a.rule} · ${a.file} 已不再命中 —— 请删除该条目（例外不许悄悄留着）`,
+        );
       }
     }
   }
@@ -219,12 +279,18 @@ function main(argv) {
       problems: [...problems, ...pkgProblems],
       pack: pack ? { total: pack.total, bad: pack.bad, missing: pack.missing } : null,
       release: { changelogHead: changelogHead?.version ?? null, pkgVersion: pkg.version },
+      historyAllowlist: allowHits.map((h) => ({ commit: h.ref, rules: h.rules, file: h.file, line: h.line })),
     }, null, 2));
     return fatal ? 1 : 0;
   }
 
   console.log(`release-precheck · scope=${scope} · ${new Date().toISOString()}`);
   if (findings.length === 0) console.log("  ✓ tracked tree / history：L1 凭据 0、L2 内部资产 0");
+  for (const h of allowHits) {
+    console.log(
+      `  ! 白名单放行 [${h.level}] ${h.rules.join(",")} @ history:${h.ref} ${h.file}:${h.line} —— ${h.allow.reason}`,
+    );
+  }
   for (const f of findings) console.log(`  ✗ [${f.level}] ${f.file}:${f.line} (${f.rules.join(",")}) @ ${f.ref}`);
   if (pack) {
     console.log(`  ${pack.bad.length === 0 ? "✓" : "✗"} npm tarball：${pack.total} 文件${pack.bad.length ? `，越界 ${pack.bad.join(", ")}` : "，无 docs/tests/.git"}`);

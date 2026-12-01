@@ -65,3 +65,23 @@ test("发布门禁 · 本仓库 tracked tree 无 L1/L2", { skip: !existsSync(`${
   }
   assert.equal(out.trim(), "", `tracked tree 命中敏感串：\n${out}`);
 });
+
+test("发布门禁 · 历史白名单：三要素同时命中才放行（commit 前缀 + 规则 id + 文件）", async () => {
+  const { matchHistoryAllowlist, HISTORY_ALLOWLIST } = await import("../tools/release-precheck.mjs");
+  const allow = [{ commit: "abc1234", rule: "ip-10", file: "tests/x.test.mjs" }];
+  const hit = { ref: "abc1234", file: "tests/x.test.mjs", rules: ["ip-10"] };
+  assert.ok(matchHistoryAllowlist(hit, allow), "三者全中必须放行");
+  assert.ok(matchHistoryAllowlist({ ...hit, ref: "history:abc1234" }, allow), "history: 前缀同样命中");
+  assert.equal(matchHistoryAllowlist({ ...hit, file: "tests/y.test.mjs" }, allow), null, "文件不同不得放行");
+  assert.equal(matchHistoryAllowlist({ ...hit, rules: ["bearer"] }, allow), null, "规则不同不得放行");
+  assert.equal(matchHistoryAllowlist({ ...hit, ref: "def5678" }, allow), null, "提交不同不得放行");
+  assert.ok(HISTORY_ALLOWLIST.length >= 1, "仓库自带的例外登记非空（否则历史门必被历史提交阻断）");
+});
+
+test("发布门禁 · 历史扫描：本仓库 --scope history 必须放行（例外可见、且不扩大）", { skip: !existsSync(`${root}/.git`) && "非 git 工作区（npm 包内跑测试）" }, () => {
+  const out = execFileSync("node", ["tools/release-precheck.mjs", "--scope", "history", "--json"], { cwd: root, encoding: "utf8" });
+  const j = JSON.parse(out);
+  assert.equal(j.ok, true, `历史扫描必须通过，实际：${JSON.stringify(j.problems)}`);
+  assert.equal(Array.isArray(j.historyAllowlist), true, "JSON 输出必须带白名单读数（可核验）");
+  assert.equal(j.historyAllowlist.every((h) => h.commit === "91bdf68"), true, "只允许 91bdf68 的历史例外");
+});
