@@ -153,7 +153,10 @@ export function createRequestHandler({ store, webDir = WEB_DIR, basePath = DEFAU
       }
 
       const body = method === "GET" || method === "HEAD" ? {} : await readJsonBody(request);
-      const { status, payload } = await router.route({ method, pathname: inner, searchParams: url.searchParams, body });
+      // 卡 `-300`（R194）：对端地址 —— **本机管理端点**（令牌签发/撤销）据此判「是不是本机」。
+      // 独立服务与 DSH 宿主插件共用这个 handler ⇒ 两边同源，不会一处严一处松。
+      const remoteAddress = request.socket?.remoteAddress ?? null;
+      const { status, payload } = await router.route({ method, pathname: inner, searchParams: url.searchParams, body, remoteAddress });
       sendJson(response, status, payload, schemaVersion);
     } catch (error) {
       sendError(response, error, schemaVersion);

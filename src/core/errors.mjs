@@ -128,6 +128,16 @@ export const ERROR_CATEGORY = Object.freeze({
   MEMORY_DIR_MISSING: EXIT.DATA,
   // 子目录非法（绝对路径 / 含 `..`）—— 用法错误：只允许工作区内相对路径
   MEMORY_SUBDIR_INVALID: EXIT.USAGE,
+  // 卡 `-300`（R194 · FR-117 P0-①）：内网只读视图的认证/授权与「启动闸」。
+  // 为什么要单独登记：登记册里原本**没有** UNAUTHORIZED / FORBIDDEN ⇒ 不登记就会**静默落 400**，
+  // 人看到「400 参数错」却不知道是「令牌不对」（设计稿 §〇 基线表的实测结论）。
+  UNAUTHORIZED: EXIT.USAGE,        // 无令牌 / 令牌不认识 / 已撤销 / 已过期 ⇒ 一律 401
+  FORBIDDEN: EXIT.USAGE,           // 身份成立但不许做这件事（非本机访问管理端）⇒ 403
+  READ_ONLY_MODE: EXIT.USAGE,      // 只读视图里发写请求 ⇒ 403（设计稿 §六·3 闸 2）
+  TOKEN_NOT_FOUND: EXIT.DATA,      // 令牌不存在
+  TOKEN_ALREADY_REVOKED: EXIT.CONFLICT, // 重复撤销（幂等语义：已撤销就报冲突，不静默改写撤销时间）
+  // 内网监听拒绝启动（fail-closed）：「要开内网但没有可用令牌」⇒ **进程起不来**（非 0 退出）。
+  INTRANET_LISTEN_REFUSED: EXIT.SERVICE,
 });
 
 /** 领域错误：带 code / 退出码 / 可选细节。 */

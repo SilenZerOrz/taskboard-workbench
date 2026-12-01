@@ -42,6 +42,8 @@ import { buildSplitAskPrompt } from "../core/split-ask.mjs";
 import { buildReviewEvidence, detectUnrunnableVerify, formatVerifyComment, normalizeVerifyCommand, summarizeVerifyOutput, VERIFY_DEFAULT_COMMAND } from "../core/verify.mjs";
 import { buildGapPrompt, buildKickoffTodos, collectGaps, evaluateKickoff } from "../core/kickoff.mjs";
 import { deriveEmptyState } from "../core/empty-state.mjs";
+// 卡 `-300`（需求 `R194` · FR-117 P0-①）：内网令牌 —— 签发/列表/撤销走 store，判活口径与只读进程同源。
+import { countLiveTokens, issueToken, listTokens, revokeToken } from "../core/tokens.mjs";
 // 2026-10-28 拍板 E1–E3 / D-M1–D-M5：项目推进清单（纯投影 + 幂等回写）与项目记忆（L2 条目 + L3 召回）。
 import { buildAdvance, renderAdvanceBlock, applyDecision } from "../core/advance.mjs";
 import { renderMemoryBlock } from "../core/memory.mjs";
@@ -107,9 +109,35 @@ function withDisplaySummary(run) {
 
 export function httpStatusFor(error) {
   if (error.code === "STORE_UNAVAILABLE") return 503;
+  // 卡 `-300`（R194 · FR-117 P0-①）：认证/授权三码必须**显式**映射 ⇒ 否则会静默落 400，
+  // 人看到「参数错」却不知道是「令牌不对」。
+  if (error.code === "UNAUTHORIZED") return 401;
+  if (error.code === "FORBIDDEN" || error.code === "READ_ONLY_MODE") return 403;
   if (error.code === "NOT_FOUND" || error.code.endsWith("_NOT_FOUND")) return 404;
   if (error.exitCode === EXIT.CONFLICT) return 409;
   return 400;
+}
+
+/**
+ * 卡 `-300`（需求 `R194`）· **本机管理端点的「只对本机开放」判据**。
+ *
+ * 为什么要有这一层：内网令牌的**签发**与**撤销**是**本机特权**（设计稿 §3.5：
+ * 「内网侧只有验签，没有签发」）⇒ 一旦把「签发」也暴露到内网，任何拿到 guest 令牌的人
+ * 都能给自己再发一把令牌，权限体系当场作废。
+ *
+ * 口径（**fail-closed**）：
+ *   · 环回地址（`127.0.0.0/8` / `::1`）⇒ 放行；
+ *   · **其它任何地址** ⇒ 403；
+ *   · **判不出来**（`remoteAddress` 缺失 / 不是 IP）⇒ 也 403 —— 宁可让人改用 CLI
+ *     （`node tools/tb-readonly.mjs token create`），也不在「不知道对端是谁」时放行。
+ */
+export function isLoopbackRemote(remoteAddress) {
+  const value = typeof remoteAddress === "string" ? remoteAddress.trim() : "";
+  if (!value) return false;
+  const bare = value.replace(/^\[|\]$/g, "").replace(/^::ffff:/i, "");
+  if (bare === "::1" || bare === "localhost") return true;
+  if (/^127(?:\.\d{1,3}){3}$/.test(bare)) return true;
+  return false;
 }
 
 /**
@@ -403,7 +431,9 @@ export function createApiRouter({ store, aiElaborator, events, executorProbe = d
       "- 不得臆断：实测不到的事实写「未取得 / 无法判定」，不编造。",
     ].join("\n");
   }
-  async function route({ method, pathname, searchParams, body = {} }) {
+  // 卡 `-300`（R194）：`remoteAddress` —— **本机管理端点**（令牌签发/撤销）据此判「是不是本机」。
+  // 独立服务与 DSH 宿主插件都从 `src/server/server.mjs` 的同一个 handler 进来 ⇒ 两边同源。
+  async function route({ method, pathname, searchParams, body = {}, remoteAddress = null }) {
     // 卡 `-237`（需求 `R173`）：同一个库同一时刻只允许一个写者。
     // follower 一律只读 —— **所有非 GET 直接 409**，不做「部分放行」：
     // 放行一半比全拒更难解释，也更容易踩到对端正跑着的执行。
@@ -444,6 +474,51 @@ export function createApiRouter({ store, aiElaborator, events, executorProbe = d
       try { probe = (await port?.probeHost?.()) ?? null; }
       catch (error) { probe = { verdict: "error:" + (error?.message ?? String(error)) }; }
       return { status: 200, payload: { schemaVersion: 2, probe } };
+    }
+    // ---------------- 卡 `-300`（需求 `R194` · FR-117 P0-①）：本机管理端点（令牌签发/列表/撤销） ----------------
+    // 三条硬口径：
+    //   ① **只对本机开放**（`remoteAddress` 必须是环回）⇒ 内网侧只有验签、没有签发（设计稿 §3.5）；
+    //   ② **明文只出现一次**（签发那一次回包）⇒ 之后没有「查看令牌」接口，库里只有 sha256 + 前缀；
+    //   ③ **写路径只经 store.mjs**（`src/core/tokens.mjs` 调 store 的令牌方法 + `recordAudit`）。
+    if (pathname === "/api/admin/tokens" || pathname.startsWith("/api/admin/tokens/")) {
+      if (!isLoopbackRemote(remoteAddress)) {
+        throw new TbError(
+          "FORBIDDEN",
+          "令牌管理端点只对本机开放（只听环回）：请在本机访问，或用 `node tools/tb-readonly.mjs token create` 签发。",
+          { endpoint: pathname, remoteAddress: remoteAddress ?? null },
+        );
+      }
+      if (pathname === "/api/admin/tokens" && method === "GET") {
+        return {
+          status: 200,
+          payload: {
+            schemaVersion: API_SCHEMA_VERSION,
+            tokens: listTokens(store, { includeRevoked: searchParams.get("includeRevoked") !== "0" }),
+            liveCount: countLiveTokens(store),
+          },
+        };
+      }
+      if (pathname === "/api/admin/tokens" && method === "POST") {
+        const issued = issueToken(store, {
+          label: body.label,
+          role: body.role,
+          actor: body.actor,
+          scopes: body.scopes,
+          projectScope: body.projectScope,
+          expiresAt: body.expiresAt,
+          createdBy: body.createdBy ?? body.actor ?? null,
+        });
+        return { status: 201, payload: { schemaVersion: API_SCHEMA_VERSION, token: issued } };
+      }
+      const revokeMatch = /^\/api\/admin\/tokens\/([^/]+)\/revoke$/.exec(pathname);
+      if (revokeMatch && method === "POST") {
+        const revoked = revokeToken(store, decodeURIComponent(revokeMatch[1]), {
+          by: body.by ?? body.createdBy ?? null,
+          reason: body.reason ?? null,
+        });
+        return { status: 200, payload: { schemaVersion: API_SCHEMA_VERSION, token: revoked } };
+      }
+      throw new TbError("NOT_FOUND", `没有这个令牌管理端点：${method} ${pathname}`, { method, pathname });
     }
     if (pathname === "/api/meta" && method === "GET") {
       return {

@@ -675,6 +675,34 @@ const rowToRequirementDoc = (row) => (row ? {
   createdAt: row.created_at, updatedAt: row.updated_at,
 } : null);
 
+/** JSON 数组列的健壮解析：解析不出 / 不是数组 ⇒ 空数组（不抛，读取路径不该被脏数据打断）。 */
+const parseJsonArray = (raw) => {
+  try { const value = JSON.parse(raw ?? "[]"); return Array.isArray(value) ? value : []; } catch { return []; }
+};
+
+/**
+ * `access_tokens` 一行 → 内部形状（卡 `-300` · 需求 `R194`）。
+ * 注意：`tokenHash` 在**内部形状**里是有的（校验要用），但**对外视图**（`tokens.mjs` 的 `publicToken`）
+ * 把它剔掉 ⇒ 列表接口与回包都看不到哈希。
+ */
+const rowToAccessToken = (row) => (row ? {
+  id: row.id,
+  label: row.label,
+  role: row.role,
+  actor: row.actor,
+  tokenHash: row.token_hash,
+  tokenPrefix: row.token_prefix,
+  scopes: parseJsonArray(row.scopes),
+  projectScope: row.project_scope ?? null,
+  createdAt: row.created_at,
+  createdBy: row.created_by ?? null,
+  expiresAt: row.expires_at ?? null,
+  revokedAt: row.revoked_at ?? null,
+  revokedBy: row.revoked_by ?? null,
+  revokeReason: row.revoke_reason ?? null,
+  lastUsedAt: row.last_used_at ?? null,
+} : null);
+
 const rowToRequirementItem = (row) => (row ? {
   id: row.id, identifier: row.identifier, projectId: row.project_id, docId: row.doc_id,
   title: row.title, description: row.description, acceptance: row.acceptance,
@@ -4091,6 +4119,66 @@ export function openStore(options = {}) {
         }
       }
       return { task: store.getTaskById(task.id), conclusion: normalized, outcome, released };
+    },
+
+    // ---------------- 内网访问令牌（卡 `-300` · 需求 `R194` · FR-117 P0-①） ----------------
+    /**
+     * 令牌落库**只经这里**（FR-117 硬约束「写路径只经 store.mjs · 终端禁止直连 SQLite」）。
+     * 表结构见 `access_tokens`（schema 16 · 卡 `-297`）：只存 `token_hash`（sha256）+ `token_prefix`，
+     * **永不存明文** ⇒ 明文只在签发那一次回包（`src/core/tokens.mjs` 的 `issueToken`）。
+     */
+    createAccessToken(row) {
+      const id = row.id ?? randomUUID();
+      db.prepare(`insert into access_tokens
+        (id,label,role,actor,token_hash,token_prefix,scopes,project_scope,created_at,created_by,expires_at)
+        values (?,?,?,?,?,?,?,?,?,?,?)`).run(
+        id,
+        row.label,
+        row.role,
+        row.actor,
+        row.tokenHash,
+        row.tokenPrefix,
+        JSON.stringify(row.scopes ?? []),
+        row.projectScope ?? null,
+        row.createdAt ?? nowIso(),
+        row.createdBy ?? null,
+        row.expiresAt ?? null,
+      );
+      return this.getAccessToken(id);
+    },
+    getAccessToken(id) {
+      const row = db.prepare("select * from access_tokens where id = ?").get(String(id));
+      return row ? rowToAccessToken(row) : null;
+    },
+    /** 按哈希现查（每请求一次 ⇒ 撤销即刻生效，不缓存）。 */
+    getAccessTokenByHash(tokenHash) {
+      const row = db.prepare("select * from access_tokens where token_hash = ?").get(String(tokenHash));
+      return row ? rowToAccessToken(row) : null;
+    },
+    listAccessTokens({ includeRevoked = true } = {}) {
+      const rows = includeRevoked
+        ? db.prepare("select * from access_tokens order by created_at, rowid").all()
+        : db.prepare("select * from access_tokens where revoked_at is null order by created_at, rowid").all();
+      return rows.map(rowToAccessToken);
+    },
+    /** 撤销：只写撤销三列，**不改 secret**（轮换＝撤销旧 + 签发新）。 */
+    revokeAccessToken(id, { by = null, reason = null, at = nowIso() } = {}) {
+      db.prepare("update access_tokens set revoked_at = ?, revoked_by = ?, revoke_reason = ? where id = ?").run(at, by, reason, String(id));
+      return this.getAccessToken(id);
+    },
+    /** 活令牌计数（启动闸 G-3 判据）：未撤销 **且** 未过期。 */
+    countLiveAccessTokens(at = nowIso()) {
+      const row = db.prepare(`select count(*) as n from access_tokens
+        where revoked_at is null and (expires_at is null or expires_at > ?)`).get(at);
+      return Number(row?.n ?? 0);
+    },
+    /**
+     * 记「最后一次使用」。**只读进程调不到这里**（它是物理只读连接，写不进去）⇒
+     * 该字段由本机侧的可写路径更新；只读视图侧的认证成功**不落这一行**（见 `src/net/readonly-server.mjs` 的口径说明）。
+     */
+    touchAccessToken(id, at = nowIso()) {
+      db.prepare("update access_tokens set last_used_at = ? where id = ?").run(at, String(id));
+      return this.getAccessToken(id);
     },
 
     // ---------------- 治理层（C5 固定红线，不可配） ----------------
