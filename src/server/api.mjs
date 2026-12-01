@@ -22,6 +22,7 @@ import { ticketStage } from "../core/ticket-stage.mjs";
 import { artifactRefKindProblems, EVIDENCE_REF_KINDS } from "../core/evidence.mjs";
 import { isHumanReviewTask, planHumanReview } from "../core/human-review.mjs";
 import { deriveNextStep } from "../core/next-step.mjs";
+import { evaluateMainSessionHealth } from "../core/main-health.mjs";
 /**
  * 能力缺失的统一措辞（真机 2026-10-29 · `:47830`「未能投递：host-unavailable · 检查宿主会话通道后重试」）。
  *
@@ -38,6 +39,8 @@ const HOST_UNAVAILABLE_NEXT = "该实例没有宿主会话通道（独立进程�
 
 import { buildDebugDispatchPrompt } from "../core/debug-dispatch.mjs";
 import { buildMainSessionCliPrompt } from "../core/cli-dispatch.mjs";
+// 卡 `-310`（R202）：投递失败时的「人话下一步 + 卡片留痕」——纯函数，能力位与 `/api/health` 同源。
+import { buildDeliveryFailureGuide } from "../core/session-dispatch.mjs";
 import { buildSplitAskPrompt } from "../core/split-ask.mjs";
 import { buildReviewEvidence, detectUnrunnableVerify, formatVerifyComment, normalizeVerifyCommand, summarizeVerifyOutput, VERIFY_DEFAULT_COMMAND } from "../core/verify.mjs";
 import { buildGapPrompt, buildKickoffTodos, collectGaps, evaluateKickoff } from "../core/kickoff.mjs";
@@ -393,6 +396,38 @@ export function createApiRouter({ store, aiElaborator, events, executorProbe = d
    * （不像 `buildTaskPrompt` 一次一卡），故不写 Step 0/1/2 的逐卡判据，改为「每接到一张卡时」
    * 的判据与停下情形 —— 保持 §一 的字段齐备，同时不臆造一次性的分步流程。
    */
+  /**
+   * 卡 `-311`（需求 `R203`）· **接任说明**：升级盖绑后投给新主会话的唯一一段话。
+   *
+   * 为什么必须投：新会话只是「一条恰好在本工作区的普通会话」—— 不告诉它，它不知道自己已经接任，
+   * 下一轮仍按普通会话行事（不读进度文档、不认领卡、不按主会话口径回报）。
+   * 口径与 FR-61 开局提示词一致（项目 / 角色 / 必读 / 回报四要素），差别只在**多一段交接口径**。
+   */
+  function buildMainHandoverPrompt({ project, before = null, after = null, previousHealth = null, cwd = null, extra = null } = {}) {
+    const name = project?.name ?? project?.id ?? "?";
+    const id = project?.id ?? "?";
+    const at = new Date().toISOString();
+    const former = before ? String(before) : "（无：本项目此前没有主会话）";
+    const why = previousHealth?.status
+      ? `原主会话健康度 = ${previousHealth.status}（${previousHealth.label ?? ""}）`
+      : "原主会话状态未知";
+    return [
+      `[任务工作台 · 主会话接任] 项目：${name}（${id}）`,
+      "",
+      `- 你已被**升级盖绑**为本项目的项目主会话（接续）：${after ?? "（本会话）"}`,
+      `- 前任主会话：${former}（已退役，历史仍可查；**不要再向它下发**）`,
+      `- 接任时间：${at}`,
+      `- 接任缘由：${why}`,
+      `- 工作区：${cwd ?? project?.workspacePath ?? "未设置"}`,
+      "",
+      "从这一轮开始：本项目的主会话下发、开局提示词、团队执行回写都指向**你**。",
+      "开工前先读 `docs/进度/当前状态.md`（唯一进度快照）与 `docs/计划文档.md` §二C·P8.6，再回报：",
+      "「当前阶段 / 已完成 / 下一步 / 验证方式」。",
+      "红线：执行侧不得写 done（完成只能由人确认）；不 push / 不 bump / 不 tag，除非拿到明确授权。",
+      ...(String(extra ?? "").trim() ? ["", "【人工补充·接任说明】", String(extra).trim()] : []),
+    ].join("\n");
+  }
+
   function buildOpeningPrompt(project) {
     return [
       `[任务工作台 · 项目主会话] 项目：${project?.name ?? project?.id ?? "?"}（${project?.id ?? "?"}）`,
@@ -1008,6 +1043,32 @@ export function createApiRouter({ store, aiElaborator, events, executorProbe = d
       const picked = await pickDispatchTarget(store, project.id, { sessionStateOf, sessionOriginOf });
       return { status: 200, payload: { projectId: project.id, ...picked, hostAvailable: true } };
     }
+    // 卡 `-311`（需求 `R203`）· **主会话健康度**（只读）：把已探到的读数翻译成一条可判定结论。
+    // 只读三件事：sessionStateOf / sessionOriginOf / listGovernanceAudit（历史接任记录）。
+    // **不建会话、不投递、不写库** —— 它只把「为什么坏」和「下一步点哪里」摆到人面前。
+    const mainSessionHealthRoute = /^\/api\/projects\/([^/]+)\/main-session\/health$/.exec(pathname);
+    if (mainSessionHealthRoute) {
+      if (method !== "GET") throw new TbError("USAGE_ERROR", "main-session/health 仅支持 GET");
+      const project = store.requireProject(decodeURIComponent(mainSessionHealthRoute[1]));
+      const mainSessionId = project.initialSessionId ?? null;
+      const liveness = mainSessionId ? await sessionStateOf(mainSessionId) : null;
+      const origin = mainSessionId ? await sessionOriginOf(mainSessionId, project) : null;
+      const health = evaluateMainSessionHealth({ mainSessionId, liveness, origin, workspacePath: project.workspacePath ?? null });
+      // 历史：治理审计里最近的「升级盖绑」记录（只读），供面板显示「前任主会话」。
+      let history = [];
+      try {
+        history = store.listGovernanceAudit({ action: "promote-main-session" })
+          .filter((a) => a.target === project.id)
+          .slice(-5)
+          .reverse()
+          .map((a) => {
+            let d = null;
+            try { d = a.detail ? JSON.parse(a.detail) : null; } catch { d = null; }
+            return { at: a.at ?? null, from: d?.before ?? null, to: d?.after ?? null, actor: a.actor ?? null, reason: a.reason ?? null };
+          });
+      } catch { history = []; }
+      return { status: 200, payload: { projectId: project.id, mainSessionId, workspacePath: project.workspacePath ?? null, health, origin, history } };
+    }
     // FR-84 补口（2026-10-22）· **本工作区已有会话**候选列表。
     // 用途：宿主**建会话**能力不可用时（实例未加载宿主 shim → `create()` 抛
     // "Agent preset binding requires a scoped context"），「重建并绑定项目主会话」这条路会**彻底走不通**，
@@ -1038,6 +1099,55 @@ export function createApiRouter({ store, aiElaborator, events, executorProbe = d
         });
       }
       return { status: 200, payload: { ...base, source: res?.source ?? "unknown", reason: res?.reason ?? null, total: all.length, candidates } };
+    }
+    // 卡 `-311`（需求 `R203`）· **升级盖绑**：把一条普通会话接为项目主会话，并接续原主会话。
+    //
+    // 与既有 sessions/rebind?sessionId= 的区别（不重复实现，只补三件事）：
+    //   ① 记进 project_sessions（approved）—— 否则新主会话在配置页里「身份不明」；
+    //   ② 投递一段接任说明（原主会话 / 接任时间 / 缘由），让新会话知道自己是接续来的；
+    //   ③ 审计 promote-main-session（before / after / 交接结果），投递失败**只回报不抛**。
+    const projectPromoteRoute = /^\/api\/projects\/([^/]+)\/sessions\/promote$/.exec(pathname);
+    if (projectPromoteRoute) {
+      if (method !== "POST") throw new TbError("USAGE_ERROR", "promote 仅支持 POST");
+      const project = store.requireProject(decodeURIComponent(projectPromoteRoute[1]));
+      const confirmed = body.confirm === true || searchParams.get("confirm") === "1";
+      if (!confirmed) return { status: 200, payload: { promoted: false, reason: "confirm-required", projectId: project.id, current: project.initialSessionId ?? null } };
+      const target = String(body.sessionId ?? searchParams.get("session") ?? "").trim();
+      if (!target) throw new TbError("USAGE_ERROR", "必须提供 sessionId");
+      const before = project.initialSessionId ?? null;
+      if (before && before === target) throw new TbError("MAIN_SESSION_UNCHANGED", `该会话已经是本项目主会话：${target}`);
+      const port = store.hostSessionPort;
+      if (!port || typeof port.sessionExists !== "function") throw new TbError("HOST_UNAVAILABLE", "宿主不支持校验会话：无法升级盖绑");
+      const existsRes = await port.sessionExists(target);
+      if (existsRes?.exists === false) throw new TbError("SESSION_NOT_FOUND", "该会话在本机不存在：不能升级为主会话", { sessionId: target });
+      let origin = null;
+      if (typeof port.sessionOrigin === "function") { try { origin = await port.sessionOrigin(target); } catch { origin = null; } }
+      const want = project.workspacePath ?? null;
+      const got = origin?.cwd ?? null;
+      const mismatch = Boolean(want && got && got !== want);
+      if (mismatch && body.force !== true) {
+        throw new TbError("SESSION_OTHER_WORKSPACE", `该会话属于另一个工作区：${got}（本项目工作区 ${want}）→ 默认拒绝；确要升级请显式 force`, { sessionId: target, cwd: got, workspacePath: want });
+      }
+      const previousHealth = before
+        ? evaluateMainSessionHealth({ mainSessionId: before, liveness: await sessionStateOf(before), origin: await sessionOriginOf(before, project), workspacePath: want })
+        : null;
+      const approved = store.approveSessionAssociation(project.id, target);
+      const rb = store.rebindInitialSession(project.id, target);
+      let handover = { delivered: false, reason: "not-requested" };
+      if (body.handover !== false) {
+        const text = buildMainHandoverPrompt({ project: rb.project, before, after: rb.after, previousHealth, cwd: got, extra: body.handoverText });
+        if (typeof port.sendPrompt === "function") {
+          try { const r = await port.sendPrompt(rb.after, text); handover = { delivered: Boolean(r?.sent), reason: r?.sent ? null : (r?.reason ?? "send-failed") }; }
+          catch (error) { handover = { delivered: false, reason: error?.code ?? String(error?.message ?? error) }; }
+        } else { handover = { delivered: false, reason: "host-cannot-send-prompt" }; }
+      }
+      const auditId = store.recordAudit({
+        actor: body.actor ?? "board", action: "promote-main-session", target: project.id, allowed: true,
+        reason: mismatch ? "force-other-workspace" : "promote",
+        detail: JSON.stringify({ before, after: rb.after, former: before, previousStatus: previousHealth?.status ?? null, cwd: got, mismatch, approved: approved.status, handoverDelivered: handover.delivered, handoverReason: handover.reason }),
+      });
+      emit("project.updated", { projectId: project.id, initialSessionId: rb.after });
+      return { status: 200, payload: { promoted: true, projectId: project.id, before, after: rb.after, former: before, previousStatus: previousHealth?.status ?? null, approved: approved.status, handover, auditId } };
     }
     // FR-84：重建并重绑项目主会话（需 confirm；成功后投递 FR-61 开局提示词并写审计）。
     const projectRebindRoute = /^\/api\/projects\/([^/]+)\/sessions\/rebind$/.exec(pathname);
@@ -2105,11 +2215,22 @@ export function createApiRouter({ store, aiElaborator, events, executorProbe = d
             // **投递失败不回落直跑**：回落会让"记录在哪里"悄悄变掉，正是本轮要消除的不可观察性。
             // 如实回 200 + delivered:false + 原因，由人决定（重试 / 重建主会话 / 显式直跑）。
             const why = reason ?? sent?.reason ?? "not-delivered";
-            try { store.recordAudit({ actor: "board", action: "exec-cli-via-main", target: task.identifier, allowed: false, reason: why, detail: `session=${mainSid} source=${mainSource ?? "null"} executor=${executor.id}` }); } catch { /* ignore */ }
+            // 卡 `-310`（R202）：失败必须**在卡上留痕**（不能只活在这一轮 HTTP 响应里），
+            // 且 `nextAction` 必须按宿主真实能力分流 —— `uiWorkspace=false` 时「打开执行会话」
+            // 在服务端这条路上必然失败，指过去等于给人一个死按钮。
+            let caps = null;
+            try { caps = typeof port?.capabilities === "function" ? port.capabilities() : null; } catch { caps = null; }
+            let liveness = null;
+            try { if (mainSid && typeof port?.sessionState === "function") liveness = await port.sessionState(mainSid); } catch { liveness = null; }
+            const guide = buildDeliveryFailureGuide({ reason: why, sessionId: mainSid, source: mainSource, capabilities: caps, liveness });
+            try { store.addComment(task.identifier, { body: guide.commentBody }); } catch { /* 留痕失败不能反噬主响应（审计仍会记） */ }
+            try { store.recordAudit({ actor: "board", action: "exec-cli-via-main", target: task.identifier, allowed: false, reason: why, detail: `session=${mainSid} source=${mainSource ?? "null"} executor=${executor.id} nextActionMode=${guide.mode}` }); } catch { /* ignore */ }
+            emit("task.updated", { taskId: task.id, identifier: task.identifier, status: task.status });
             return { status: 200, payload: {
               ran: false, via: "main-session", delivered: false,
               sessionId: mainSid, source: mainSource, executor: executor.id, reason: why,
-              nextAction: "先「打开执行会话」确认主会话可用 / 重建并绑定项目主会话后重试；确需服务端直跑请显式传 direct:true",
+              nextAction: guide.nextAction, nextActionMode: guide.mode,
+              hostCapabilities: caps, sessionLiveness: liveness,
               prompt: cliPrompt,
             } };
           }

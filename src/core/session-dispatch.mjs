@@ -92,3 +92,64 @@ export function evaluateSessionCreation({ sessionId = null, exists = null, reque
   }
   return { ok: true, reason: null, detail: null };
 }
+
+/**
+ * 卡 `-310`（需求 `R202`）：**投递失败时的下一步与卡片留痕**（纯函数，无 IO）。
+ *
+ * 真机事故（2026-11-25 · `/tmp/dsh-web.log:400`）：`/exec-cli` 经主会话下发回
+ * `delivered:false / session-cold`，但
+ *   ① 卡片上**一条评论都没有** —— 人只看到一条 toast，回看卡面是干净的；
+ *   ② `nextAction` 写死「先『打开执行会话』确认主会话可用」，而该实例
+ *      `host.capabilities.uiWorkspace=false` ⇒ **这个按钮在服务端那条路上必然失败**。
+ *
+ * 所以这里把「人话指引」收成一份判据：
+ *   · `uiWorkspace === true`  ⇒ 可以指「打开执行会话」按钮；
+ *   · 其它（false / null / 探不到）⇒ **按不可用处理**，改写「DSH 侧栏手动打开会话 <sid>」。
+ * 判不准时偏向「给一条人真能照做的路」，而不是给人一个更漂亮的死按钮。
+ */
+
+/** 宿主是否具备「看板代打开会话」的能力位。只有**显式 true** 才算可用（判不准一律不算）。 */
+export function canOpenSessionFromBoard(capabilities) {
+  try { return capabilities?.uiWorkspace === true; } catch { return false; }
+}
+
+/** 把会话存活读数压成一行可核对的人话（`null` = 宿主没提供这项探测）。 */
+export function formatSessionLiveness(state, sessionId = "") {
+  if (!state || typeof state !== "object") return "探不到（宿主未提供 sessionState）";
+  const parts = [];
+  if (state.exists !== undefined) parts.push(`exists=${state.exists}`);
+  if (state.live !== undefined) parts.push(`live=${state.live}`);
+  if (state.running !== undefined) parts.push(`running=${state.running}`);
+  if (state.pending !== undefined) parts.push(`pending=${state.pending}`);
+  if (!parts.length) return "探不到（宿主未提供 sessionState）";
+  const cold = state.exists === true && state.live === false ? " · 冷会话（未装载）" : "";
+  return `${parts.join(" · ")}${cold}${sessionId ? `（${sessionId}）` : ""}`;
+}
+
+/**
+ * @param {object} input
+ * @param {string} input.reason - 失败原因码（`session-cold` / `session-not-found` / `prompt-unavailable` / 宿主原文）
+ * @param {string|null} input.sessionId - 目标（主）会话
+ * @param {string|null} input.source - 会话来源（`project-main` / `task` …）
+ * @param {object|null} input.capabilities - 宿主能力位（与 `/api/health` 的 `host.capabilities` 同源）
+ * @param {object|null} input.liveness - `sessionState()` 的返回（可空）
+ * @returns {{mode: "board-open"|"sidebar-manual", nextAction: string, commentBody: string}}
+ */
+export function buildDeliveryFailureGuide({ reason = "", sessionId = null, source = null, capabilities = null, liveness = null } = {}) {
+  const code = String(reason ?? "").trim() || "not-delivered";
+  const sid = String(sessionId ?? "").trim();
+  const openable = canOpenSessionFromBoard(capabilities);
+  const directCaveat = "确需服务端直跑可显式传 `direct:true` —— 但直跑的执行记录不在任何会话里";
+  const nextAction = openable
+    ? `点卡片上的「打开执行会话」（主会话 ${sid || "（未绑定）"}）把它打开，确认可用后再点一次下发；${directCaveat}。`
+    : `看板无法代打开（宿主 uiWorkspace 不可用）：请在 DSH 侧栏手动打开主会话 ${sid || "（未绑定）"}，保持打开后再点一次下发；${directCaveat}。`;
+  const commentBody = [
+    `⚠ 主会话下发失败：delivered:false，未回落直跑`,
+    `- 原因码：${code}`,
+    `- 会话：${sid || "（未绑定）"}（来源 ${source ?? "未知"}）`,
+    `- 存活：${formatSessionLiveness(liveness, sid)}`,
+    `- 下一步：${nextAction}`,
+    `- 说明：本卡状态与归属未动（没投递成功就不认领、不绑会话）。`,
+  ].join("\n");
+  return { mode: openable ? "board-open" : "sidebar-manual", nextAction, commentBody };
+}

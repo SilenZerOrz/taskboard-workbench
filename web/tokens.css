@@ -1394,3 +1394,15 @@ button.danger { border-color: var(--danger); color: var(--danger); background: v
 }
 .exec-ref-viewer.with-ln .exec-ref-viewer-ln { display: block; }
 .exec-ref-viewer-tools { display: flex; gap: var(--space-2); padding: 0 var(--space-3) var(--space-2); }
+
+/* ---------------------------------------------------------------- 卡 -311（R203）· 主会话健康度 */
+.tb-main-health {
+  display: flex; flex-direction: column; gap: var(--space-1);
+  border: var(--border-hairline) solid var(--border); border-radius: var(--radius-md);
+  padding: var(--space-2); margin: var(--space-1) 0; background: var(--surface);
+}
+.tb-main-health-head { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
+.tb-main-health-reasons {
+  margin: 0; padding-left: 1.2em; font-size: 12px; line-height: 1.6; color: var(--text-muted);
+}
+.tb-main-health-reasons li::marker { color: var(--text-muted); }

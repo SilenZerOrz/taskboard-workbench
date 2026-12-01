@@ -3846,6 +3846,108 @@
           if (lv.live) return pill(`在线${lv.running ? " · 运行中" : " · 空闲"}`, "ok");
           return pill("存在 · 未装载", "warn", "会话文件在磁盘上，但本实例没有装载它 —— 投递/打开前需要先在 DSH 打开一次");
         };
+        // 卡 `-311`（需求 `R203`）：**主会话健康度** + **升级盖绑接续**。
+        // 病根（2026-11-25 真机）：主会话 `exists=true · live=false`，页面只有一枚「存在 · 未装载」黄标，
+        // 与「下一步点哪里」之间没有任何连接；而「重建并绑定主会话」在 rc.5 下必失败
+        // （`Agent preset binding requires a scoped context`）⇒ 唯一走得通的接续是**把一条已在线的普通会话升级盖绑**。
+        const healthBox = mk("div", "tb-main-health");
+        let healthPayload = await api("GET", `/api/projects/${encodeURIComponent(state.projectId)}/main-session/health`).catch(() => null);
+
+        /** 升级盖绑控件：**未探测不列候选**（用户口径：找人要之前先点一次只读探测）。 */
+        function buildPromoteControl() {
+          const box = mk("div", "tb-bind-existing");
+          let open = false;
+          const toggle = btn("升级盖绑（用普通会话接续主会话）…", () => { void render(); });
+          const render = async () => {
+            if (open) { open = false; box.replaceChildren(toggle); return; }
+            open = true;
+            const body = mk("div", "tb-bind-existing-body");
+            const holder = mk("div", null, "");
+            const note = mk("p", "hint", "候选会话：**未探测** —— 点「只读探测候选」再列（不探测就不打宿主，避免每次展开都触发一次全量枚举）。");
+            body.append(
+              note,
+              row(
+                mk("span", "hint", "来源：宿主 `sessionQuery` 已持久化会话，按本项目工作区过滤（只读，不建会话）"),
+                btn("只读探测候选", async () => {
+                  holder.replaceChildren(mk("p", "hint", "正在只读探测…"));
+                  let payload = null;
+                  try { payload = await api("GET", `/api/projects/${encodeURIComponent(state.projectId)}/sessions/candidates`); }
+                  catch (error) { holder.replaceChildren(mk("p", "hint", `探测失败：${error.message}`)); return; }
+                  const rows = (payload?.candidates ?? []).filter((c) => !c.isCurrent);
+                  if (!rows.length) {
+                    holder.replaceChildren(mk("p", "hint", payload?.source === "unavailable"
+                      ? `宿主未能列出会话（${payload?.reason ?? "未知"}）—— 可到「改绑到本工作区已有会话…」手动粘贴标识。`
+                      : "本项目工作区下没有其它已持久化会话 —— 先在 DSH 里新建一条会话，再回来探测。"));
+                    return;
+                  }
+                  const pick = mk("select", "tb-bind-existing-select");
+                  pick.appendChild(option("", "（选择要升级的会话…）"));
+                  for (const c of rows) pick.appendChild(option(c.sessionId, `${String(c.sessionId).slice(0, 18)}…${c.title ? ` · ${c.title}` : ""}${c.liveness?.live ? "（在线）" : "（未装载）"}`));
+                  const hand = mk("textarea", "tb-bind-existing-input");
+                  hand.rows = 3;
+                  hand.value = `接续说明：你接任本项目主会话。前任 ${healthPayload?.mainSessionId ?? "（无）"}（健康度 ${healthPayload?.health?.status ?? "未知"}）。请先读 docs/进度/当前状态.md，再按主会话口径开工。`;
+                  const go = btn("升级盖绑并接续", async () => {
+                    const sid = pick.value;
+                    if (!sid) { showBanner("请先选择一个会话", "error"); return; }
+                    const ok = window.confirm(`把 ${String(sid).slice(0, 18)}… 升级盖绑为本项目主会话？\n\n· 主会话指针改写（旧指针 ${String(healthPayload?.mainSessionId ?? "（空）").slice(0, 14)}… 退役，会话本身不删除）\n· 该会话记入「已批准关联」\n· 投递接任说明（失败会如实回报，不谎报「已投递」）`);
+                    if (!ok) return;
+                    try {
+                      const r = await api("POST", `/api/projects/${encodeURIComponent(state.projectId)}/sessions/promote`, { confirm: true, sessionId: sid, handoverText: hand.value });
+                      showBanner(`已升级盖绑：${r.before ? `${String(r.before).slice(0, 14)}…` : "（空）"} → ${String(r.after).slice(0, 14)}…；关联已记批准；接任说明${r.handover?.delivered ? "已投递" : `未投递：${r.handover?.reason ?? "未知"}`}`, r.handover?.delivered ? "info" : "error");
+                      await resolveBinding(state.projectId);
+                      await renderConfig();
+                    } catch (error) {
+                      const hint = error.code === "SESSION_OTHER_WORKSPACE" ? "（该会话属于另一个工作区）"
+                        : error.code === "SESSION_NOT_FOUND" ? "（该会话在本机不存在）"
+                        : error.code === "MAIN_SESSION_UNCHANGED" ? "（它已经是主会话）" : "";
+                      showBanner(`升级失败：${error.message}${hint}`, "error");
+                    }
+                  }, "primary");
+                  holder.replaceChildren(row("会话", pick), row("接任说明（可改）", hand), row("", go));
+                }),
+              ),
+              holder,
+            );
+            box.replaceChildren(toggle, body);
+          };
+          box.appendChild(toggle);
+          return box;
+        }
+
+        const renderHealth = () => {
+          const h = healthPayload?.health ?? null;
+          const head = mk("div", "tb-main-health-head");
+          head.appendChild(mk("strong", null, "主会话健康度"));
+          head.appendChild(h ? pill(`${h.label}（${h.status}）`, h.severity) : pill("探测失败", "warn"));
+          const r = h?.readings ?? {};
+          const readings = mk("p", "hint", h
+            ? `exists=${r.exists === null || r.exists === undefined ? "未知" : r.exists} · live=${r.live ? "true" : "false"} · running=${r.running ? "true" : "false"} · cwd=${r.cwd ?? "未知"}`
+            : "未取得读数（健康度端点不可用）");
+          const reasons = mk("ul", "tb-main-health-reasons");
+          for (const t of (h?.reasons ?? [])) reasons.appendChild(mk("li", null, t));
+          const bar = mk("div", "tb-bind-bar");
+          bar.appendChild(btn("只读探测", async () => {
+            healthPayload = await api("GET", `/api/projects/${encodeURIComponent(state.projectId)}/main-session/health`).catch(() => null);
+            renderHealth();
+            if (healthPayload?.health) showBanner(`健康度：${healthPayload.health.label}（${healthPayload.health.status}）`, healthPayload.health.severity === "ok" ? "info" : "error");
+            else showBanner("健康度探测失败", "error");
+          }));
+          if ((h?.actions ?? []).includes("open-session") && healthPayload?.mainSessionId) {
+            bar.appendChild(hostBtn("打开主会话", () => openSessionJump(healthPayload.mainSessionId)));
+          }
+          bar.appendChild(buildPromoteControl());
+          healthBox.replaceChildren(head, readings, reasons, bar);
+        };
+        renderHealth();
+        links.appendChild(healthBox);
+        // 前任主会话（来自治理审计的接任记录）：只展示最近 1 条，且不与当前指针重复。
+        const formerHit = (healthPayload?.history ?? []).find((x) => x?.from && x.from !== healthPayload?.mainSessionId);
+        if (formerHit) {
+          const formerLabel = mk("span", null, `前任主会话 · ${String(formerHit.from).slice(0, 14)}…`);
+          formerLabel.title = String(formerHit.from);
+          links.appendChild(row(formerLabel, pill("已退役", ""), hostBtn("打开会话", () => openSessionJump(formerHit.from))));
+        }
+
         const rebindMain = async () => {
           if (!window.confirm("重建并绑定项目主会话？\n\n将新建一个会话、写回项目主会话指针，并投递 FR-61 开局提示词（旧指针被替换；旧会话本身不被删除）。")) return;
           try {
@@ -6381,7 +6483,8 @@
                 "",
                 `下一步：${r.nextAction ?? "先确认主会话可用后重试"}`,
               ].join("\n");
-              showBanner(`未下发：${r.reason ?? "原因未知"}（未回落直跑）`, "error");
+              // 卡 `-310`（R202）：横幅里直接透出服务端按宿主能力分流后的「下一步」（不能只给一个枚举码）。
+              showBanner(`未下发：${r.reason ?? "原因未知"}（未回落直跑）· 下一步：${r.nextAction ?? "先确认主会话可用后重试"}`, "error");
               return;
             }
             cliOut.textContent = r?.via === "main-session"

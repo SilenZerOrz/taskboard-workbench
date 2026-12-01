@@ -42,7 +42,7 @@ function stubCli(dir) {
   return { file, marker };
 }
 
-function setup({ withHost = true, attribute = true, bindMain = true, sendResult = null } = {}) {
+function setup({ withHost = true, attribute = true, bindMain = true, sendResult = null, capabilities = null, sessionState = null } = {}) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "tb-cli-via-main-"));
   TEMPS.push(dir);
   const ws = path.join(dir, "ws");
@@ -64,6 +64,9 @@ function setup({ withHost = true, attribute = true, bindMain = true, sendResult 
         sent.push({ sid, text });
         return sendResult ?? { sent: true };
       },
+      // 卡 `-310`：能力位与 `/api/health` 的 `host.capabilities` **同源**（同一个 port 方法）。
+      capabilities: () => capabilities,
+      sessionState: async () => sessionState,
     };
   }
   // 探测桩：把 `claude` 指到桩可执行文件 —— 若真 spawn，marker 一定会出现。
@@ -130,6 +133,52 @@ test("投递失败 ⇒ 如实回 delivered:false，**不回落直跑**（不 spa
   const after = store.requireTaskRef(t.identifier);
   assert.equal(after.status, "todo", "没投递成功就不该认领");
   assert.equal(after.sessionId ?? null, null, "没投递成功也不该绑会话");
+  store.close();
+});
+
+test("投递失败（session-cold + uiWorkspace 不可用）⇒ 卡上留 1 条评论；nextAction 指「DSH 侧栏手动打开」而非死按钮", async () => {
+  const { store, t, route } = setup({
+    sendResult: { sent: false, reason: "session-cold" },
+    capabilities: { uiWorkspace: false, sessionController: true, prompt: true },
+    sessionState: { exists: true, live: false },
+  });
+  const before = store.listComments(t.identifier).length;
+  const r = await execCli(route, t, { async: true });
+  assert.equal(r.payload.delivered, false);
+  assert.equal(r.payload.nextActionMode, "sidebar-manual");
+  assert.match(String(r.payload.nextAction), /DSH 侧栏手动打开/, "uiWorkspace 不可用时必须给人真能走的这一步");
+  assert.doesNotMatch(String(r.payload.nextAction), /打开执行会话/, "不得再把人指去一个必然失败的按钮");
+  assert.match(String(r.payload.nextAction), /session-main-1/, "必须点名会话标识");
+  assert.match(String(r.payload.nextAction), /不在任何会话里/, "direct 逃生口要写明代价");
+  // ① 卡片留痕：只留 1 条，且四样都在
+  const comments = store.listComments(t.identifier);
+  assert.equal(comments.length, before + 1, "失败必须在卡上留痕，且只留一条");
+  const body = String(comments[comments.length - 1].body ?? "");
+  assert.match(body, /session-cold/, "原因码");
+  assert.match(body, /session-main-1/, "会话标识");
+  assert.match(body, /DSH 侧栏手动打开/, "可执行动作");
+  assert.match(body, /不在任何会话里/, "direct:true 的代价");
+  assert.match(body, /live=false/, "存活读数（本实例确实探到了）");
+  // ② 审计仍是一条 allowed:false，并记下分流结果
+  const audits = store.listGovernanceAudit({ action: "exec-cli-via-main" });
+  const last = audits[audits.length - 1];
+  assert.equal(last.allowed, false);
+  assert.match(String(last.detail ?? ""), /nextActionMode=sidebar-manual/);
+  // ③ 状态没被动（没投递成功就不认领）
+  assert.equal(store.requireTaskRef(t.identifier).status, "todo");
+  store.close();
+});
+
+test("同一失败 + uiWorkspace 可用 ⇒ nextAction 指「打开执行会话」（两形态互斥，两条都要断言）", async () => {
+  const { store, t, route } = setup({
+    sendResult: { sent: false, reason: "session-cold" },
+    capabilities: { uiWorkspace: true, sessionController: true, prompt: true },
+    sessionState: { exists: true, live: false },
+  });
+  const r = await execCli(route, t, { async: true });
+  assert.equal(r.payload.nextActionMode, "board-open");
+  assert.match(String(r.payload.nextAction), /打开执行会话/);
+  assert.doesNotMatch(String(r.payload.nextAction), /DSH 侧栏手动打开/);
   store.close();
 });
 
