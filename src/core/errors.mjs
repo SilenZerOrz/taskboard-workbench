@@ -138,6 +138,16 @@ export const ERROR_CATEGORY = Object.freeze({
   TOKEN_ALREADY_REVOKED: EXIT.CONFLICT, // 重复撤销（幂等语义：已撤销就报冲突，不静默改写撤销时间）
   // 内网监听拒绝启动（fail-closed）：「要开内网但没有可用令牌」⇒ **进程起不来**（非 0 退出）。
   INTRANET_LISTEN_REFUSED: EXIT.SERVICE,
+  // 卡 `-303`（R194 · FR-117 P1-②）：多终端写入策略的四类新码。
+  // 为什么要单独登记：`TbError.exitCode = ERROR_CATEGORY[code] ?? EXIT.DATA` ⇒ 不登记就**静默落 400**，
+  // 而这几条全部是「撞了」（409）或「请求本身不成立」（400），混成 400 会让人以为是参数错。
+  CLAIM_LOST: EXIT.CONFLICT,            // 写回 / 心跳时执行锁不再属于本会话 ⇒ 409
+  MISSING_IDEMPOTENCY_KEY: EXIT.USAGE,  // 写请求缺 `Idempotency-Key` ⇒ 400（缺参数 ≠ 撞版本）
+  IDEMPOTENCY_KEY_REUSED: EXIT.CONFLICT,// 同键不同参 ⇒ 409
+  IDEMPOTENCY_IN_PROGRESS: EXIT.CONFLICT,// 同键并发处理中 ⇒ 409
+  RATE_LIMITED: EXIT.USAGE,             // 限流 ⇒ 显式 429（`httpStatusFor` 单列一档）
+  // 卡 `-302`：内网 MCP 网关拒绝启动（上游写者不可达）⇒ 服务类错误，非 0 退出。
+  MCP_GATEWAY_UPSTREAM_DOWN: EXIT.SERVICE,
 });
 
 /** 领域错误：带 code / 退出码 / 可选细节。 */

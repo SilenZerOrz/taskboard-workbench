@@ -113,6 +113,8 @@ export function httpStatusFor(error) {
   // 人看到「参数错」却不知道是「令牌不对」。
   if (error.code === "UNAUTHORIZED") return 401;
   if (error.code === "FORBIDDEN" || error.code === "READ_ONLY_MODE") return 403;
+  // 卡 `-303`（R194）：限流必须显式 429 —— 落到 400 会被客户端当「参数错」重试，越重试越堵。
+  if (error.code === "RATE_LIMITED") return 429;
   if (error.code === "NOT_FOUND" || error.code.endsWith("_NOT_FOUND")) return 404;
   if (error.exitCode === EXIT.CONFLICT) return 409;
   return 400;

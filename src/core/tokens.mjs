@@ -21,9 +21,15 @@ import { TbError } from "./errors.mjs";
 /** 令牌角色（设计稿 §3.1）。P0 只有只读访客；`human`/`agent` 为后续写通道预留。 */
 export const TOKEN_ROLES = Object.freeze(["human", "agent", "guest"]);
 
-/** P0 的作用域词表（设计稿 §3.1）：**只有** `read:guest`。
- *  「评审通过 / 置 done / 人工校验」永不对 agent 令牌开放（FR-117 验收）—— P0 连写通道都没有。 */
-export const TOKEN_SCOPES = Object.freeze(["read:guest"]);
+/**
+ * 作用域词表（设计稿 §3.1）：**只扩不换**。
+ *   · P0（卡 `-300`/`-301`）：只有 `read:guest`；
+ *   · P1（卡 `-302`/`-303`）：新增 `read:full` / `comment` / `claim` / `progress` / `review`。
+ *
+ * ⚠ `review` **只含「请求评审」**（`in_review`）；「评审通过 / 置 done / 人工校验」**没有对应 scope**，
+ * 永不对 agent 开放（FR-117 验收⑤）。这不是「少发一把钥匙」，而是**词表里根本没有这扇门**。
+ */
+export const TOKEN_SCOPES = Object.freeze(["read:guest", "read:full", "comment", "claim", "progress", "review"]);
 
 /** 明文令牌格式：`tb_<role>_<random>`（设计稿 §3.1）。 */
 export const TOKEN_FORMAT_PREFIX = "tb_";
@@ -67,18 +73,20 @@ export function normalizeRole(role) {
  * 不在词表内 ⇒ 报错（不静默丢弃 —— 静默丢弃会让人以为「限住了」，其实没限）。
  */
 export function normalizeScopes(scopes) {
-  if (scopes === undefined || scopes === null) return [...TOKEN_SCOPES];
+  // 默认仍是**只读**（设计稿 §3.1：最小权限）。要写必须显式给 `--scopes`，
+  // 不做「按 role 自动放宽」—— 自动放宽会让「签发一把 agent 令牌」顺手拿到写权限。
+  if (scopes === undefined || scopes === null) return ["read:guest"];
   const list = Array.isArray(scopes) ? scopes : String(scopes).split(",");
   const out = [];
   for (const raw of list) {
     const value = String(raw).trim();
     if (!value) continue;
     if (!TOKEN_SCOPES.includes(value)) {
-      throw new TbError("INVALID_FIELD", `令牌作用域非法：${value}（P0 只允许：${TOKEN_SCOPES.join(" / ")}）`, { scope: value, allowed: TOKEN_SCOPES });
+      throw new TbError("INVALID_FIELD", `令牌作用域非法：${value}（允许：${TOKEN_SCOPES.join(" / ")}）`, { scope: value, allowed: TOKEN_SCOPES });
     }
     if (!out.includes(value)) out.push(value);
   }
-  return out.length ? out : [...TOKEN_SCOPES];
+  return out.length ? out : ["read:guest"];
 }
 
 /**

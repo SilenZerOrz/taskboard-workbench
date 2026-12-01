@@ -352,7 +352,7 @@ export function requirementList({ store }, args = {}) {
 
 /* ---------------- requirement_upsert（写） ---------------- */
 
-export function requirementUpsert({ store }, args = {}) {
+export function requirementUpsert({ store, actor = null }, args = {}) {
   const { project } = resolveProject(store, args);
   const contract = contractReadout(store, project.id, args.contract);
   const refCandidate = [args.id, args.requirement].find((x) => typeof x === "string" && x.trim() !== "");
@@ -378,7 +378,7 @@ export function requirementUpsert({ store }, args = {}) {
     // 卡 `-176`/`-177`（口径 X）：`acceptanceSet` **永远**反映写入后的真实状态；
     // 但只有这次 patch 真带了 `acceptance` 才落审计（否则 99/129 的空验收条目每改一次标题就添一行审计）。
     const acc = patch.acceptance !== undefined
-      ? markAcceptance(store, { identifier: updated.identifier, acceptance: updated.acceptance, actor: "mcp", entry: "mcp:requirement_upsert:update", detail: { changed: Object.keys(patch) } })
+      ? markAcceptance(store, { identifier: updated.identifier, acceptance: updated.acceptance, actor: actor ?? "mcp", entry: "mcp:requirement_upsert:update", detail: { changed: Object.keys(patch) } })
       : acceptanceFlag(updated.acceptance);
     return { created: false, item: requirementSnapshot(updated), changed: Object.keys(patch), contract, acceptanceSet: acc.acceptanceSet };
   }
@@ -397,13 +397,13 @@ export function requirementUpsert({ store }, args = {}) {
     contract: args.contract,
   });
   // 卡 `-176`（口径 X）：新建时「没给验收」= 显式缺口 —— 回包 `acceptanceSet:false` + 落 `governance_audit`。
-  const acc = markAcceptance(store, { identifier: created.identifier, acceptance: created.acceptance, actor: "mcp", entry: "mcp:requirement_upsert" });
+  const acc = markAcceptance(store, { identifier: created.identifier, acceptance: created.acceptance, actor: actor ?? "mcp", entry: "mcp:requirement_upsert" });
   return { created: true, item: requirementSnapshot(created), contract, acceptanceSet: acc.acceptanceSet };
 }
 
 /* ---------------- requirement_change（写 · 变更影响面确认门） ---------------- */
 
-export function requirementChange({ store }, args = {}) {
+export function requirementChange({ store, actor = null }, args = {}) {
   const { project } = resolveProject(store, args);
   const ref = [args.requirement, args.id].find((x) => typeof x === "string" && x.trim() !== "");
   if (!ref) throw fail("USAGE_ERROR", "requirement_change 需要 requirement（条目编号或 id）", {});
@@ -434,7 +434,7 @@ export function requirementChange({ store }, args = {}) {
   const changeId = sha256(JSON.stringify([item.identifier, before.version, Object.keys(patch).sort().map((k) => [k, String(patch[k])])])).slice(0, 12);
 
   if (args.apply !== true) {
-    store.recordAudit({ actor: "agent", action: "requirement-change-preview", target: item.identifier, allowed: true, reason: "preview", detail: `${Object.keys(patch).join(",")} change=${changeId}（未落地）` });
+    store.recordAudit({ actor: actor ?? "agent", action: "requirement-change-preview", target: item.identifier, allowed: true, reason: "preview", detail: `${Object.keys(patch).join(",")} change=${changeId}（未落地）` });
     return {
       applied: false,
       needs_approval: true,
@@ -459,7 +459,7 @@ export function requirementChange({ store }, args = {}) {
     throw fail("CHANGE_ID_MISMATCH", "change_id 与当前条目状态 / 补丁不符（条目在预览后被改过，或补丁换了）：请重新预览", { identifier: item.identifier, given, computed: changeId });
   }
   const updated = store.updateRequirementItem(item.identifier, { ...patch, contract: args.contract });
-  store.recordAudit({ actor: "agent", action: "requirement-change", target: item.identifier, allowed: true, reason, detail: `${Object.keys(patch).join(",")} change=${changeId}` });
+  store.recordAudit({ actor: actor ?? "agent", action: "requirement-change", target: item.identifier, allowed: true, reason, detail: `${Object.keys(patch).join(",")} change=${changeId}` });
   return {
     applied: true,
     change_id: changeId,
@@ -567,7 +567,7 @@ export function cardCreate({ store }, args = {}) {
 
 /* ---------------- card_progress（写 · 证据必填 + 规范摘要门） ---------------- */
 
-export function cardProgress({ store }, args = {}) {
+export function cardProgress({ store, actor = null, source = "mcp" }, args = {}) {
   const ref = [args.card, args.ref, args.task]
     .find((x) => typeof x === "string" && x.trim() !== "")?.trim() ?? "";
   if (ref === "") throw fail("USAGE_ERROR", "card_progress 需要 card（任务编号或 id）", {});
@@ -610,7 +610,7 @@ export function cardProgress({ store }, args = {}) {
   const wanted = typeof args.status === "string" && args.status.trim() !== "" ? args.status.trim() : null;
   if (wanted && wanted !== statusBefore) {
     // 走**执行侧状态门**（不是 updateTask）：done 只能人点 / 人工校验任务不得改状态 / backlog→todo 属授权
-    after = store.teamSetTaskStatus(task.identifier, { status: wanted, actor: "agent" });
+    after = store.teamSetTaskStatus(task.identifier, { status: wanted, actor: actor ?? "agent", source });
     statusChanged = true;
   }
 
@@ -640,7 +640,7 @@ export function cardProgress({ store }, args = {}) {
  * 工具一上线就是死的。要写过程性证据（command / url / reading）请走 `card_progress`；
  * 这里只写**交付证据**（verdict / deviation / boundary / artifacts）。
  */
-export function cardEvidenceSubmit({ store, agentId }, args = {}) {
+export function cardEvidenceSubmit({ store, agentId, actor = null }, args = {}) {
   const ref = [args.card, args.ref, args.task]
     .find((x) => typeof x === "string" && x.trim() !== "")?.trim() ?? "";
   if (ref === "") throw fail("USAGE_ERROR", "card_evidence_submit 需要 card（任务编号或 id）", {});
@@ -659,7 +659,7 @@ export function cardEvidenceSubmit({ store, agentId }, args = {}) {
     artifacts: args.artifacts,
     artifactRefs: submittedRefs,
     // 身份不是自报：默认取**进程身份**（`--agent-id`），显式 `actor_id` 只在测试里用。
-    actor: args.actor_id ?? agentId ?? "agent",
+    actor: args.actor_id ?? actor ?? agentId ?? "agent",
   });
 
   const after = store.requireTaskRef(task.identifier);

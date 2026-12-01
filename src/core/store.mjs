@@ -116,6 +116,46 @@ export function runExceededMax(run, { now = Date.now(), maxMs = null } = {}) {
 export const DEFAULT_CLAIM_TTL_MS = 30 * 60 * 1000;
 /** 心跳新鲜度阈值：超过即认为执行侧已停止推进（**缺心跳本身不计为失败**）。 */
 export const DEFAULT_HEARTBEAT_GAP_MS = 10 * 60 * 1000;
+/** 卡 `-303`：幂等键窗口（设计稿 §五·2 的 24h）。 */
+export const IDEMPOTENCY_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * 卡 `-303`（需求 `R194` · FR-117 P1-②）：**认领失效的四种成因**（设计稿 §六·2）。
+ *
+ * 旧口径把「未持锁 / 已到期 / 被别人换锁」压成一个字符串 `not-claimed-or-expired`，
+ * 原持有者无法分辨自己是**到期**还是**被抢**。这里给出唯一判据（纯函数，可单测）：
+ *
+ * | 返回 | 含义 | 判据 |
+ * | --- | --- | --- |
+ * | `null` | 锁仍属于我（或无法判定但未过期） | `claim_lock` 为空 且 调用方没给 lock |
+ * | `not-held` | 本机从未持锁 / 锁为空 / 是别人一把**已过期**的锁 | — |
+ * | `expired` | 锁还是我的，但 `claim_expires` 已过 | `lock` 相符 且 到期 |
+ * | `stolen` | 锁被别人换掉了（且对方的租约仍在期内） | `lock` 不符 且 对方未到期 |
+ */
+export function claimLostReason(task, { lock = null, now = Date.now() } = {}) {
+  if (!task) return "not-held";
+  const held = task.claimLock ?? null;
+  const expiresRaw = task.claimExpires ?? null;
+  const expires = expiresRaw ? Date.parse(expiresRaw) : null;
+  const expired = expires !== null && Number.isFinite(expires) && expires <= now;
+  if (!held) return "not-held";
+  if (lock && String(held) !== String(lock)) return expired ? "not-held" : "stolen";
+  if (lock && String(held) === String(lock)) return expired ? "expired" : null;
+  return expired ? "expired" : null;
+}
+
+/** 409 的「差异字段」过渡实现（无 schema）：比较**我读到的**与**当前最新**两行，回答「我读之后谁改了什么」。 */
+export function taskFieldDiff(before, after) {
+  if (!before || !after) return [];
+  const fields = ["title", "description", "acceptance", "verifyCommand", "status", "priority", "owner", "reviewState", "parentId"];
+  const out = [];
+  for (const field of fields) {
+    const a = before[field] ?? null;
+    const b = after[field] ?? null;
+    if (String(a ?? "") !== String(b ?? "")) out.push(field);
+  }
+  return out;
+}
 // ---- 失败会计与熔断（FR-78） ------------------------------------------------
 /** 连续非成功次数的默认阈值；达到即自动置"受阻"并停止自动重试。 */
 export const DEFAULT_FAILURE_LIMIT = 2;
@@ -1985,7 +2025,10 @@ export function openStore(options = {}) {
         : null;
       db.exec("begin immediate");
       try {
-        db.prepare(
+        // 卡 `-303`（需求 `R194`）：CAS **必须校验 `res.changes`**。
+        // 旧写法把 `.run()` 的返回值丢掉 —— 两个终端同时改同一张卡时，后到的 UPDATE 命中 0 行，
+        // 事务照样 commit、照样回 200 ⇒ **静默丢写**（设计稿 §四·3）。这里照抄 `updateComment` 的正确写法。
+        const updated = db.prepare(
           `update tasks set title = ?, description = ?, acceptance = ?, verify_command = ?, status = ?, priority = ?, labels = ?, owner = ?,
                   parent_id = ?, max_retries = ?, blocked_at = ?${releaseClaim}${clearOrder}, version = version + 1, updated_at = ? where id = ? and version = ?`,
         ).run(nextTitle, nextDescription, nextAcceptance, nextVerifyCommand, nextStatus, nextPriority, JSON.stringify(nextLabels), nextOwner,
@@ -1993,6 +2036,19 @@ export function openStore(options = {}) {
           // FR-79：受阻起始时间（人工置"受阻"也记；离开受阻即清空）
           nextStatus === "blocked" ? (current.blockedAt ?? timestamp) : null,
           timestamp, current.id, expectedVersion);
+        if (updated.changes !== 1) {
+          const fresh = store.getTaskById(current.id);
+          db.exec("rollback");
+          throw new TbError("VERSION_CONFLICT", "任务已被他人修改，你的本次写入**没有生效**，请重新读取后再提交", {
+            taskId: current.id,
+            identifier: current.identifier,
+            expectedVersion,
+            currentVersion: fresh?.version ?? null,
+            changedFields: taskFieldDiff(current, fresh),
+            changedBy: fresh?.updatedBy ?? null,
+            changedAt: fresh?.updatedAt ?? null,
+          });
+        }
         // FR-11：显式落点（拖拽）写回 —— 放在状态更新**之后**，才能把卡放进"目标列"的正确下标
         // （列集合此刻已含它自己）。状态与位置是**同一次** PATCH 的两个字段，必须同生共死 ⇒ 同一事务。
         if (order) applyBoardOrder(db, order.ordered);
@@ -2044,7 +2100,15 @@ export function openStore(options = {}) {
           taskId: current.id, expectedVersion, currentVersion: current.version,
         });
       }
-      db.prepare("delete from tasks where id = ?").run(current.id);
+      // 卡 `-303`：预检与删除之间可被插队（TOCTOU）⇒ 删除必须带版本谓词，并校验 `changes`。
+      const deleted = db.prepare("delete from tasks where id = ? and version = ?").run(current.id, expectedVersion);
+      if (deleted.changes !== 1) {
+        const fresh = store.getTaskById(current.id);
+        throw new TbError("VERSION_CONFLICT", "任务已被他人修改，请重新读取后再删除", {
+          taskId: current.id, identifier: current.identifier, expectedVersion,
+          currentVersion: fresh?.version ?? null, changedFields: taskFieldDiff(current, fresh),
+        });
+      }
       return { id: current.id, identifier: current.identifier, deleted: true };
     },
 
@@ -2169,8 +2233,15 @@ export function openStore(options = {}) {
         throw new TbError("VERSION_CONFLICT", "需求文档已被他人修改，请重新读取后再提交", { docId: doc.id, expectedVersion, currentVersion: doc.version });
       }
       const body = changes.body === undefined ? doc.body : String(changes.body);
-      db.prepare("update requirement_docs set body = ?, version = version + 1, updated_at = ? where id = ? and version = ?")
+      const updated = db.prepare("update requirement_docs set body = ?, version = version + 1, updated_at = ? where id = ? and version = ?")
         .run(body, nowIso(), doc.id, expectedVersion);
+      if (updated.changes !== 1) {
+        // 卡 `-303`：同 `updateTask` —— 预检通过≠写时仍是那一版。
+        const fresh = store.getRequirementDocById(doc.id);
+        throw new TbError("VERSION_CONFLICT", "需求文档已被他人修改，请重新读取后再提交", {
+          docId: doc.id, expectedVersion, currentVersion: fresh?.version ?? null,
+        });
+      }
       return store.getRequirementDocById(doc.id);
     },
 
@@ -2744,7 +2815,21 @@ export function openStore(options = {}) {
       args.push(task.id, at);
       if (lock) { sql += " and claim_lock = ?"; args.push(lock); }
       const res = db.prepare(sql).run(...args);
-      if (res.changes !== 1) return { ok: false, reason: "not-claimed-or-expired" };
+      if (res.changes !== 1) {
+        // 卡 `-303`：把「未持锁 / 已到期 / 被抢」分开报（`reason` 保留旧字符串给既有调用方，
+        // 新增 `claimLostReason` 给 P1 写通道与验证台；四值口径见 `claimLostReason`）。
+        const fresh = store.getTaskById(task.id);
+        return {
+          ok: false,
+          reason: "not-claimed-or-expired",
+          claimLostReason: claimLostReason(fresh, { lock, now: ts }),
+          claim: {
+            lock: fresh?.claimLock ?? null,
+            expiresAt: fresh?.claimExpires ?? null,
+            owner: fresh?.claimOwner ?? null,
+          },
+        };
+      }
       // FR-82：心跳同时计入当前尝试（heartbeats / last_heartbeat_at）
       store.heartbeatTaskRun(task.identifier, { now: ts, silent });
       if (note) { try { store.addComment(task.id, { body: `心跳：${note}` }); } catch { /* ignore */ } }
@@ -4187,6 +4272,45 @@ export function openStore(options = {}) {
       db.prepare("insert into governance_audit (id, at, actor, action, target, allowed, reason, detail) values (?,?,?,?,?,?,?,?)").run(id, nowIso(), actor, action, target, allowed ? 1 : 0, reason, detail);
       return id;
     },
+
+    /**
+     * 卡 `-303`（R194 · FR-117 P1-②）· **幂等键**（24h 窗口，**不改 schema**）。
+     *
+     * 设计稿 §五 给的严格版要一张键表（schema 16 / D6）—— 但 `-303` 卡面写明「停下：需要改 schema」。
+     * 因此走**过渡档 + 回放**：把「键 → 首次响应」写进 `governance_audit.detail`（TEXT 列，本来就为
+     * 留痕而存在），`target` = `idem:<actor>:<key>` ⇒ 按主体隔离（D-10），`action` = `idempotency`。
+     *
+     * 与设计稿「乙」的差别（**更好，不是更差**）：乙只保证「不产生第二行」，本实现把首次响应体也存下来，
+     * 同键同参重放时**原样回首次结果** ⇒ 验收④的「回首次结果」这一半也成立。
+     * 代价：键记录与审计同表（行数会涨），24h 窗口靠读时过滤（不跑清理作业）。
+     */
+    findIdempotencyEntry({ actor = null, key, windowMs = IDEMPOTENCY_WINDOW_MS } = {}) {
+      const target = `idem:${actor ?? ""}:${String(key ?? "")}`;
+      const rows = db.prepare("select * from governance_audit where action = 'idempotency' and target = ? order by at desc, rowid desc").all(target);
+      const cutoff = Date.now() - windowMs;
+      for (const row of rows) {
+        const atMs = Date.parse(row.at);
+        if (!Number.isFinite(atMs) || atMs < cutoff) continue;
+        let detail = null;
+        try { detail = JSON.parse(row.detail ?? "{}"); } catch { continue; }
+        if (!detail || detail.phase !== "done") continue;
+        return {
+          at: row.at,
+          actor,
+          key: String(key),
+          tool: detail.tool ?? null,
+          requestHash: detail.requestHash ?? null,
+          statusCode: detail.statusCode ?? 200,
+          responseJson: detail.responseJson ?? null,
+        };
+      }
+      return null;
+    },
+    recordIdempotency({ actor = null, key, tool = null, requestHash = null, statusCode = 200, responseJson = null } = {}) {
+      const target = `idem:${actor ?? ""}:${String(key ?? "")}`;
+      const detail = JSON.stringify({ phase: "done", tool, requestHash, statusCode, responseJson });
+      return store.recordAudit({ actor, action: "idempotency", target, allowed: true, reason: `tool=${tool ?? "-"}`, detail });
+    },
     listGovernanceAudit(filter = {}) {
       const clauses = []; const params = [];
       if (filter.action) { clauses.push("action = ?"); params.push(filter.action); }
@@ -4194,8 +4318,15 @@ export function openStore(options = {}) {
       const where = clauses.length ? `where ${clauses.join(" and ")}` : "";
       return db.prepare(`select * from governance_audit ${where} order by at, rowid`).all(...params).map((r) => ({ id: r.id, at: r.at, actor: r.actor, action: r.action, target: r.target, allowed: !!r.allowed, reason: r.reason, detail: r.detail }));
     },
-    /** 红线①：执行侧不得写 done → 拒绝 + 审计。 */
-    teamSetTaskStatus(ref, { status, actor = "team" } = {}) {
+    /**
+     * 红线①：执行侧不得写 done → 拒绝 + 审计。
+     *
+     * 卡 `-303`（R194 · FR-117 P1-②）补两道闸（**均在事务之前**，拒绝时零业务写入）：
+     *   · `expectedVersion` 给了 ⇒ 版本闸：不一致 ⇒ `VERSION_CONFLICT`（409 + 当前版本 + 差异字段）；
+     *   · `expectLock` 给了 ⇒ 租约闸：锁不符 ⇒ `CLAIM_LOST`（reason 四值）。
+     * 两者都不给时保持旧行为（团队通道现有调用方不受影响）。
+     */
+    teamSetTaskStatus(ref, { status, actor = "team", expectedVersion = undefined, expectLock = undefined, source = null } = {}) {
       const t = store.requireTaskRef(ref);
       if (status === "done") {
         store.recordAudit({ actor, action: "set-status", target: t.identifier, allowed: false, reason: "agent-cannot-write-done", detail: `requested done (from ${t.status})` });
@@ -4205,6 +4336,37 @@ export function openStore(options = {}) {
       if (isHumanReviewTask(t)) {
         store.recordAudit({ actor, action: "set-status", target: t.identifier, allowed: false, reason: "human-review-not-executable", detail: `requested ${status}` });
         throw new TbError("HUMAN_REVIEW_NOT_EXECUTABLE", `任务 ${t.identifier} 是人工校验任务：执行侧不得改其状态`, { identifier: t.identifier });
+      }
+      // 卡 `-303`：版本闸（权限门之后、事务之前 —— 越权优先于版本，避免用 409 探测版本）。
+      if (expectedVersion !== undefined && expectedVersion !== null) {
+        if (!Number.isInteger(expectedVersion) || expectedVersion < 1) {
+          throw invalidField("expectedVersion", "expectedVersion 必须是 ≥1 的整数");
+        }
+        if (expectedVersion !== t.version) {
+          throw new TbError("VERSION_CONFLICT", "任务已被他人修改，你的本次写入**没有生效**，请重新读取后再提交", {
+            identifier: t.identifier,
+            expectedVersion,
+            currentVersion: t.version,
+            changedFields: status !== t.status ? ["status"] : [],
+          });
+        }
+      }
+      // 卡 `-303`：认领租约闸（设计稿 §六·2）。锁不是我的 ⇒ 409 `CLAIM_LOST`，**零写入**。
+      if (expectLock !== undefined && expectLock !== null) {
+        const lost = claimLostReason(t, { lock: expectLock });
+        if (lost) {
+          try {
+            store.recordAudit({ actor, action: "set-status", target: t.identifier, allowed: false, reason: `claim-lost:${lost}`, detail: `requested ${status}` });
+          } catch { /* 留痕失败不改变判定 */ }
+          throw new TbError("CLAIM_LOST", "认领已失效：这张卡的执行锁不再属于本会话（已到期 / 已被另一终端接手）", {
+            identifier: t.identifier,
+            reason: lost,
+            lock: expectLock,
+            expiresAt: t.claimExpires ?? null,
+            currentOwner: t.claimOwner ?? null,
+            currentExpiresAt: t.claimExpires ?? null,
+          });
+        }
       }
       if (!TEAM_WRITABLE_STATUSES.includes(status)) {
         // 卡 `-262`（需求 `R186`）：旧文案只说「不允许」，不列合法值 —— 传中文时读起来像「这个状态不允许」，
@@ -4217,8 +4379,21 @@ export function openStore(options = {}) {
       }
       // 状态离开"进行中"即释放认领（FR-77）
       const clearClaim = status === "in_progress" ? "" : ", claim_lock = null, claim_expires = null, claim_owner = null, last_heartbeat_at = null";
-      db.prepare(`update tasks set status = ?${clearClaim}, version = version + 1, updated_at = ? where id = ?`).run(status, nowIso(), t.id);
-      store.recordAudit({ actor, action: "set-status", target: t.identifier, allowed: true, reason: "team-writable", detail: status });
+      // 卡 `-303`：带版本时用 CAS 谓词并校验 `changes`（与 `updateTask` 同一口径）。
+      const hasVersion = expectedVersion !== undefined && expectedVersion !== null;
+      const res = hasVersion
+        ? db.prepare(`update tasks set status = ?${clearClaim}, version = version + 1, updated_at = ? where id = ? and version = ?`).run(status, nowIso(), t.id, expectedVersion)
+        : db.prepare(`update tasks set status = ?${clearClaim}, version = version + 1, updated_at = ? where id = ?`).run(status, nowIso(), t.id);
+      if (res.changes !== 1) {
+        const fresh = store.getTaskById(t.id);
+        throw new TbError("VERSION_CONFLICT", "任务已被他人修改，你的本次写入**没有生效**，请重新读取后再提交", {
+          identifier: t.identifier,
+          expectedVersion,
+          currentVersion: fresh?.version ?? null,
+          changedFields: taskFieldDiff(t, fresh),
+        });
+      }
+      store.recordAudit({ actor, action: "set-status", target: t.identifier, allowed: true, reason: source ? `${source}:set-status` : "team-writable", detail: status });
       // FR-112（卡 `-194`）：**状态变化必须进事件流**。此前全仓只有 3 处 emit（updateTask / requestReview /
       // 评审收口），本入口与 applyTeamTaskOutcome 直接写列 ⇒ 实测 175 次完成类变更里 46 次（26%）无事件，
       // 而诊断 / 看护 / 通知 / M1 度量**全部**建在事件流上 —— 漏 26% 等于度量基础不可信。
