@@ -70,6 +70,7 @@
 | CLI | `tb` 命令（项目 / 任务 / 评论的 CRUD，JSON 输出 + 稳定退出码） |
 | MCP | **10 个工具**（只读 5 + 写 5）+ prompt `taskboard.flow`，stdio 传输 |
 | 项目记忆 | `<工作区>/.taskboard/memory/` 六份文件 + 可复算 digest；`proposed → accepted` 需人确认；配置页引导 + MCP `memoryRefs[]` |
+| 内网共享 | 独立只读进程（默认回环 / 显式开内网）+ 令牌（签发·撤销·过期·scope）+ 白名单投影脱敏 + 限流 + 独立只读页 |
 | DSH 插件 | `dsh.bundle.patch` + `dsh.client`（web 平台侧栏 / 布局 / 槽位注入），会话内「任务工作台」标签页 |
 
 ## 安装
@@ -222,6 +223,10 @@ node scripts/tb-flow.mjs start --cwd /path/to/repo                # 缺项目时
 | `TB_HOST_URL` | `tb-flow --host` 的默认基址 | `http://127.0.0.1:3080` |
 | `TB_BASE` | 开局「设置类判据」里 `node -e` 取项目设置的基址 | 同上 |
 | `TEAM_ENGINE` | 团队执行引擎：`instruction`（默认，指令降级）/ `agent-teams` / `official` | `instruction` |
+| `TB_INTRANET_LISTEN` | 内网只读进程的**显式开关**：非 `1` 一律只听 `127.0.0.1`（写 `0.0.0.0` 也会被强制回环） | 关闭 |
+| `TB_INTRANET_HOST` | 开启内网时的监听地址 | `0.0.0.0`（仅在开关为 `1` 时生效） |
+| `TB_READONLY_PORT` | 内网只读进程端口 | `47831` |
+| `TB_TOKENS_DISABLED` | **逃生开关**：置 `1` 时只读进程不认令牌（仅本机调试，开内网前必须确认为空） | 关闭 |
 
 项目级配置（工作区路径、审批策略、执行者选择、会话关联、规范来源等）在 Web 看板的「配置」页里维护。
 
@@ -236,6 +241,7 @@ src/core/             存储、状态机、团队模板、执行编排、看护
 src/server/           HTTP API 与事件流
 src/host/             团队引擎与工具面
 src/mcp/              MCP 契约层（stdio server + 十个工具：只读五 / 写五 + prompt taskboard.flow）
+src/net/              内网只读进程（readonly-server）—— 自开 socket、物理只读连接，不写库
 skills/taskboard-flow/ 主流程技能包（八步 × 六栏 + 每步 references + 错误码 + 装载说明）
 scripts/tb-flow.mjs   `tb-flow` 开局装载块 CLI（start / snippet / check）
 web/                  本地 Web 看板（app.js / tokens.css / index.html）
@@ -259,7 +265,7 @@ node src/mcp/server.mjs --print-tools   # MCP 工具清单自检
 
 | 项 | 值 |
 | --- | --- |
-| 当前版本 | **`0.3.8`**（2026-12-01） |
+| 当前版本 | **`0.3.9`**（2026-12-01） |
 | 发布轨 | `stable` → npm `dist-tags.latest` |
 | 版本策略 | `0.3.x` 期 patch 承载「修复 + 可选能力」；`0.4.0` 留给计划文档里预留的确认层 `acceptance_state` |
 | dsh 兼容 | `>=0.2.2-rc.3`（`package.json#engines.dsh`）；真机验证 `0.2.2-rc.5` |
