@@ -69,6 +69,7 @@
 | 双宿主 | web 与 desktop **共用同一份库**：写者租约 + 只读跟随条 + `dataDir` 自证 |
 | CLI | `tb` 命令（项目 / 任务 / 评论的 CRUD，JSON 输出 + 稳定退出码） |
 | MCP | **10 个工具**（只读 5 + 写 5）+ prompt `taskboard.flow`，stdio 传输 |
+| 项目记忆 | `<工作区>/.taskboard/memory/` 六份文件 + 可复算 digest；`proposed → accepted` 需人确认；配置页引导 + MCP `memoryRefs[]` |
 | DSH 插件 | `dsh.bundle.patch` + `dsh.client`（web 平台侧栏 / 布局 / 槽位注入），会话内「任务工作台」标签页 |
 
 ## 安装
@@ -258,7 +259,7 @@ node src/mcp/server.mjs --print-tools   # MCP 工具清单自检
 
 | 项 | 值 |
 | --- | --- |
-| 当前版本 | **`0.3.7`**（2026-12-01） |
+| 当前版本 | **`0.3.8`**（2026-12-01） |
 | 发布轨 | `stable` → npm `dist-tags.latest` |
 | 版本策略 | `0.3.x` 期 patch 承载「修复 + 可选能力」；`0.4.0` 留给计划文档里预留的确认层 `acceptance_state` |
 | dsh 兼容 | `>=0.2.2-rc.3`（`package.json#engines.dsh`）；真机验证 `0.2.2-rc.5` |

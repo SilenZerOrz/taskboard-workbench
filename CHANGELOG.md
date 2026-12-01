@@ -6,6 +6,17 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 每个版本对应一个 annotated tag（`vX.Y.Z`）与一条 GitHub Release；npm dist-tag 与 dsh 兼容区间随版本记录。
 
+## [0.3.8] - 2026-12-01
+
+> 主题：**项目记忆从「有骨架」到「可写入、可确认」** —— agent 只能提，人确认才生效；已确认的条目不会被 agent 覆盖。
+> 读数：`node --test` 全绿 · `bench-project-memory` **19/19** · `release-precheck` **EXIT=0**。
+
+### 新增
+
+- **项目记忆 proposed / accepted 写入流（卡 `-299` / 需求 `R193` / FR-116）** —— `0.3.6` 已落目录骨架、
+  frontmatter 与可复算索引；本版接上写入流：agent 写入一律落 `proposed`，**人确认后才 `accepted`**；
+  已 `accepted` 的条目不可被 agent 覆盖（`MEMORY_ENTRY_LOCKED`）；配置页有引导卡；MCP 工具带 `memoryRefs[]` 供开局读取。
+
 ## [0.3.7] - 2026-12-01
 
 > 主题：把 `0.3.6` 之后攒下的**执行链路修复**先单独发一版 —— 主会话下发失败不再与「没有投递通道」混为一谈，
