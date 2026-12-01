@@ -6,11 +6,34 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 每个版本对应一个 annotated tag（`vX.Y.Z`）与一条 GitHub Release；npm dist-tag 与 dsh 兼容区间随版本记录。
 
+## [0.4.1] - 2026-12-01
+
+> 主题：**主会话这条路要能自证可用** —— 下发失败不再写死一条走不通的「下一步」；主会话可只读体检，坏了能升级盖绑接任。
+> 读数：`node --test` **1502 / 1502 / 0** · `bench-main-delivery-guide` / `bench-main-session-health` 两台隔离验证台 · `release-precheck --scope all` **EXIT=0**。
+
+### 修复
+
+- **主会话下发失败留痕与能力分流（卡 `-310` / 需求 `R202`）** —— `src/core/session-dispatch.mjs` 新增
+  `buildDeliveryFailureGuide` / `canOpenSessionFromBoard` / `formatSessionLiveness`：投递失败后按**宿主能力位**给「下一步」，
+  `uiWorkspace=false` 时给「DSH 侧栏手动打开 + 会话标识」与 `direct` 逃生口，不再写死「先打开执行会话」（该形态必然失败）；
+  `/exec-cli` 经主会话下发失败时，卡上**只新增 1 条**评论 + 1 条 `exec-cli-via-main` 审计，不刷屏。
+- **主会话健康度检测与升级盖绑（卡 `-311` / 需求 `R203`）** —— 新增 `GET /api/projects/:id/main-session/health`
+  （六态 `unbound / missing / cold / …` 只读结论，**不探活、不写库、不建会话**）与
+  `POST /api/projects/:id/sessions/promote`（`confirm` 必需 + 三条校验码；写指针 + 记入已批准关联 + 审计 + 投递接任说明，
+  投递失败只如实回报不抛）；配置页新增健康度卡与「升级盖绑」二次确认入口，**未探测时不自动列候选**。
+- 新增两台隔离验证台：`tools/bench-main-delivery-guide.mjs` / `tools/bench-main-session-health.mjs`。
+
+### 升级注意
+
+- **schema 仍 16**：本版不建表、不改列。
+- 回退到 `0.4.0` 不受影响：新增的是端点与前端区块，旧版没有对应入口。
+- 本版不改变「只有主会话能下发」的口径；失败分流只是把「走不通的下一步」换成**当前宿主真能走的那一步**。
+
 ## [0.4.0] - 2026-12-01
 
 > 主题：**多终端可写，但写只有一条路，并发不丢写** —— 写入护栏先行，再把 MCP 从 stdio 扩到 HTTP/SSE。
 > 版号口径：`0.4.0` 原留给确认层 `acceptance_state`；按 2026-12-01 决策先承载「多终端写通道」（新协议），
-> `acceptance_state` 顺延到 `0.4.x`。
+> `acceptance_state` 顺延到 `0.4.2`（`0.5.0` 保持决策层 Router 原槽位）。
 > 读数：`node --test` 全绿 · `bench-mcp-http` **18/18** · 反证 **2 红** · `release-precheck --scope all` **EXIT=0**。
 
 ### 新增

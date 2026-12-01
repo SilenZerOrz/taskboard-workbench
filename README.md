@@ -281,9 +281,9 @@ node src/mcp/server.mjs --print-tools   # MCP 工具清单自检
 
 | 项 | 值 |
 | --- | --- |
-| 当前版本 | **`0.4.0`**（2026-12-01） |
+| 当前版本 | **`0.4.1`**（2026-12-01） |
 | 发布轨 | `stable` → npm `dist-tags.latest` |
-| 版本策略 | `0.4.x` 承载「新能力 + 新写协议」；`0.4.0` 用于**多终端写通道**（写入护栏 + MCP over HTTP），确认层 `acceptance_state` 顺延到 `0.4.x` |
+| 版本策略 | 按版本序列依次发布：`0.4.0` **多终端写通道**（写入护栏 + MCP over HTTP）→ `0.4.1` **主会话可用性**（下发失败分流 + 健康度/升级盖绑）→ `0.4.2` 确认层 `acceptance_state`；`0.5.0` 保持决策层 Router 原槽位 |
 | dsh 兼容 | `>=0.2.2-rc.3`（`package.json#engines.dsh`）；真机验证 `0.2.2-rc.5` |
 | Node 要求 | `>= 22.5.0`（依赖 `node:sqlite`） |
 | 运行时依赖 | 无 |
